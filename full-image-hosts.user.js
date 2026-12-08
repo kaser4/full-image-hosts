@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Full image instead of thumbnail
 // @namespace    kaser.full-image-hosts
-// @version      2.4.0
+// @version      2.5.0
 // @description  Hover a saved-site thumbnail to enlarge the picture. Click the enlarged picture to close it.
 // @updateURL    https://raw.githubusercontent.com/kaser4/full-image-hosts/main/full-image-hosts.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaser4/full-image-hosts/main/full-image-hosts.user.js
@@ -46,6 +46,12 @@
     {
       name: 'imgtraffic',
       domain: 'imgtraffic.com',
+      useLink: true,
+      swaps: [],
+    },
+    {
+      name: 'imgnova',
+      domain: 'imgnova.cc',
       useLink: true,
       swaps: [],
     },
@@ -156,6 +162,7 @@
     const before = path;
     path = path.replace(/\.md\.(jpe?g|png|gif|webp|avif|bmp)$/i, '.$1');
     path = path.replace(/\.th\.(jpe?g|png|gif|webp|avif|bmp)$/i, '.$1');
+    path = path.replace(/_t\.(jpe?g|png|gif|webp|avif|bmp)$/i, '.$1');
     if (imgtraffic) {
       path = path.replace(/\/[a-z]-(\d+)\//i, '/$1/');
       path = path.replace(/\.(jpe?g|png|gif|webp|avif|bmp)\.html$/i, '.$1');
@@ -189,18 +196,17 @@
     const src = pictureUrl(img);
     const found = ruleFor(src);
     if (!found) return null;
-    let next = applySwaps(found.url.href, found.rule) || found.url.href;
-    const grown = directFull(next);
+    const swapped = applySwaps(found.url.href, found.rule);
+    if (swapped) return directFull(swapped) || swapped;
+    const grown = directFull(found.url.href);
     if (grown) return grown;
     const link = typeof img.closest === 'function' ? img.closest('a') : null;
-    if (link) {
+    if (link && found.rule.useLink !== false) {
       const fromLink = directFull(link.href);
       if (fromLink) return fromLink;
-      if (found.rule.useLink !== false && isDirectImage(link.href) && link.href !== found.url.href) {
-        return link.href;
-      }
+      if (isDirectImage(link.href) && link.href !== found.url.href) return link.href;
     }
-    return next;
+    return found.url.href;
   }
 
   let popupHost = null;
