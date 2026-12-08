@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Full image instead of thumbnail
 // @namespace    kaser.full-image-hosts
-// @version      2.6.0
+// @version      2.8.0
 // @description  Hover a saved-site thumbnail to enlarge the picture. Click the enlarged picture to close it.
 // @updateURL    https://raw.githubusercontent.com/kaser4/full-image-hosts/main/full-image-hosts.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaser4/full-image-hosts/main/full-image-hosts.user.js
@@ -55,6 +55,12 @@
       useLink: true,
       swaps: [],
     },
+    {
+      name: 'turboimagehost',
+      domain: 'turboimagehost.com, turboimg.net',
+      useLink: true,
+      swaps: [],
+    },
   ];
 
   function gmGet(key, fallback) {
@@ -101,10 +107,18 @@
     let changed = false;
     DEFAULTS.forEach((def) => {
       const wanted = domainsOf(def);
-      const exists = loaded.some((rule) => domainsOf(rule).some((item) => wanted.some((part) => item === part || item.endsWith('.' + part) || part.endsWith('.' + item))));
-      if (exists) return;
-      loaded.push(copyRule(def));
-      changed = true;
+      const existing = loaded.find((rule) => domainsOf(rule).some((item) => wanted.some((part) => item === part || item.endsWith('.' + part) || part.endsWith('.' + item))));
+      if (!existing) {
+        loaded.push(copyRule(def));
+        changed = true;
+        return;
+      }
+      const have = domainsOf(existing);
+      const missing = wanted.filter((part) => !have.some((item) => item === part || item.endsWith('.' + part) || part.endsWith('.' + item)));
+      if (missing.length) {
+        existing.domain = have.concat(missing).join(', ');
+        changed = true;
+      }
     });
     if (changed) gmSet('hosts', loaded);
     return loaded;
@@ -270,26 +284,59 @@
     return found ? found[0] : '';
   }
 
+  function turboViewer(raw) {
+    const value = String(raw || '');
+    if (/turboimagehost\.com\/p\/\d+\//i.test(value)) {
+      try { return new URL(value, location.href).href; } catch (e) { return null; }
+    }
+    let url;
+    try { url = new URL(value, location.href); } catch (e) { return null; }
+    const host = url.hostname.toLowerCase();
+    if (host !== 'turboimg.net' && !host.endsWith('.turboimg.net')) return null;
+    const file = url.pathname.match(/\/t\d*\/(\d+)_(.+)\.(jpe?g|png|gif|webp)$/i);
+    if (!file) return null;
+    return 'https://www.turboimagehost.com/p/' + file[1] + '/' + file[2] + '.' + file[3] + '.html';
+  }
+
+  function pageFor(el) {
+    if (!el) return null;
+    if (el.tagName === 'IMG') {
+      const link = typeof el.closest === 'function' ? el.closest('a') : null;
+      return turboViewer(pictureUrl(el)) || (link && turboViewer(link.getAttribute('href')));
+    }
+    return turboViewer(controlAddress(el));
+  }
+
   function pictureFromHtml(html, base) {
+    if (!html || /Just a moment/i.test(String(html).slice(0, 800))) return null;
     const doc = new DOMParser().parseFromString(html, 'text/html');
+    const direct = doc.querySelector('#imageid');
+    if (direct) {
+      const full = absoluteUrl(direct.getAttribute('src'), base);
+      if (full && isDirectImage(full) && !/\/t\d*\//i.test(full)) return full;
+    }
     const og = doc.querySelector('meta[property="og:image"], meta[name="og:image"]');
     const ogUrl = og && absoluteUrl(og.getAttribute('content'), base);
-    if (ogUrl && isDirectImage(ogUrl)) return knownPicture(ogUrl) || ogUrl;
+    if (ogUrl && isDirectImage(ogUrl) && !/\/t\d*\//i.test(ogUrl)) return knownPicture(ogUrl) || ogUrl;
     const img = doc.querySelector('#image, img.image-img, img.image-center, img.pic, center a > img');
     if (!img) return null;
     const src = imageSource(img, base);
-    return src ? (knownPicture(src) || src) : null;
+    if (!src || /\/t\d*\//i.test(src)) return null;
+    return knownPicture(src) || src;
   }
 
   function loadPicturePage(url) {
     if (pagePictureCache.has(url)) return pagePictureCache.get(url);
-    const job = fetchPage(url).then((html) => pictureFromHtml(html, url)).catch(() => null);
+    const headers = /turboimagehost\.com/i.test(url) ? { Referer: 'https://www.turboimagehost.com/', Accept: 'text/html' } : null;
+    const job = fetchPage(url, headers).then((html) => pictureFromHtml(html, url)).catch(() => null);
     pagePictureCache.set(url, job);
     return job;
   }
 
   function resolveControl(el) {
     if (!el) return Promise.resolve(null);
+    const page = pageFor(el);
+    if (page) return loadPicturePage(page);
     if (el.tagName === 'IMG') return Promise.resolve(chooseFull(el));
     const raw = controlAddress(el);
     if (!raw) return Promise.resolve(null);
@@ -407,7 +454,7 @@
 
     function interesting(el) {
       if (!el) return false;
-      if (el.tagName === 'IMG') return !!chooseFull(el);
+      if (el.tagName === 'IMG') return !!(chooseFull(el) || pageFor(el));
       const raw = controlAddress(el);
       if (!raw) return false;
       if (knownPicture(raw)) return true;
@@ -588,7 +635,7 @@
     return added;
   }
 
-  function fetchPage(url) {
+  function fetchPage(url, headers) {
     return new Promise((resolve, reject) => {
       if (typeof GM_xmlhttpRequest !== 'function') {
         reject(new Error('missing'));
@@ -597,6 +644,8 @@
       GM_xmlhttpRequest({
         method: 'GET',
         url: url,
+        headers: headers || {},
+        anonymous: false,
         timeout: 20000,
         onload: (res) => {
           if (res.status >= 200 && res.status < 400) resolve(res.responseText || '');
@@ -631,7 +680,13 @@
       '.panel button{border:1px solid #8eb6ff;border-radius:7px;padding:6px 10px;font:inherit;cursor:pointer;background:#3d84f5;color:#fff;}',
       '.panel button.alt{background:#3a4354;color:#fff;border:1px solid #a8b3c7;}',
       '.panel .actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;}',
-      '.panel .site{display:flex;justify-content:space-between;gap:8px;align-items:center;padding:6px 0;border-top:1px solid #4a5568;color:#f4f6fa;}',
+      '.panel .sites{display:grid;grid-template-columns:1fr 1fr;gap:8px;max-height:280px;margin-top:10px;overflow-y:auto;padding-right:4px;}',
+      '.panel .sites::-webkit-scrollbar{width:10px;}',
+      '.panel .sites::-webkit-scrollbar-track{background:#22262e;border-radius:8px;}',
+      '.panel .sites::-webkit-scrollbar-thumb{background:#8b97ad;border-radius:8px;}',
+      '.panel .site{display:flex;justify-content:space-between;gap:8px;align-items:center;min-width:0;padding:8px;background:#22262e;border:1px solid #4a5568;border-radius:8px;color:#f4f6fa;}',
+      '.panel .site b{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+      '.panel .site button{flex:none;}',
       '.panel .url{word-break:break-all;background:#2c3340;color:#f4f6fa;border:1px solid #6d788c;border-radius:7px;padding:6px;margin-top:4px;}',
       '.panel .ok{color:#9aebbb;font-weight:700;}',
       '.panel .bad{color:#ffc2b8;font-weight:700;}',
@@ -649,16 +704,16 @@
       left: '12px',
       right: 'auto',
       bottom: 'auto',
-      width: '340px',
+      width: '640px',
       'max-width': 'calc(100vw - 24px)',
-      'max-height': 'calc(100vh - 24px)',
+      'max-height': '360px',
       margin: '0',
       padding: '0',
       border: '0',
       background: 'transparent',
       transform: 'none',
       display: 'block',
-      overflow: 'auto',
+      overflow: 'hidden',
       'z-index': '2147483647',
     });
     const shadow = host.attachShadow({ mode: 'open' });
@@ -674,7 +729,7 @@
     close.addEventListener('click', () => host.remove());
     top.appendChild(close);
     root.appendChild(top);
-    const list = el('div');
+    const list = el('div', 'sites');
     root.appendChild(list);
     if (!rules.length) {
       list.appendChild(el('p', null, 'No saved sites.'));
