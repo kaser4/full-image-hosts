@@ -1,0 +1,808 @@
+// ==UserScript==
+// @name         Full image instead of thumbnail
+// @namespace    kaser.full-image-hosts
+// @version      2.4.0
+// @description  Hover a saved-site thumbnail to enlarge the picture. Click the enlarged picture to close it.
+// @updateURL    https://raw.githubusercontent.com/kaser4/full-image-hosts/main/full-image-hosts.user.js
+// @downloadURL  https://raw.githubusercontent.com/kaser4/full-image-hosts/main/full-image-hosts.user.js
+// @match        *://*/*
+// @include      file://*full-image-hosts.html*
+// @run-at       document-start
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @grant        GM_xmlhttpRequest
+// @connect      *
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const DEFAULTS = [
+    {
+      name: 'pixhost',
+      domain: 'pixhost.to, pixhost.cc, pixhost.org, pixhost.icu, pixho.st',
+      useLink: true,
+      swaps: [
+        { from: '/thumbs/', to: '/images/' },
+        { from: '://t', to: '://img' },
+      ],
+    },
+    {
+      name: 'imagetwist',
+      domain: 'imagetwist.com',
+      useLink: true,
+      swaps: [{ from: '/th/', to: '/i/' }],
+    },
+    {
+      name: 'fastpic',
+      domain: 'fastpic.org',
+      useLink: true,
+      swaps: [
+        { from: '/thumb/', to: '/big/' },
+        { from: '.jpeg', to: '.jpg' },
+      ],
+    },
+    {
+      name: 'imgtraffic',
+      domain: 'imgtraffic.com',
+      useLink: true,
+      swaps: [],
+    },
+  ];
+
+  function gmGet(key, fallback) {
+    try {
+      if (typeof GM_getValue === 'function') return GM_getValue(key, fallback);
+    } catch (e) {}
+    return fallback;
+  }
+
+  function gmSet(key, value) {
+    try {
+      if (typeof GM_setValue === 'function') GM_setValue(key, value);
+    } catch (e) {}
+  }
+
+  function lockStyle(node, props) {
+    node.style.setProperty('all', 'initial', 'important');
+    Object.keys(props).forEach((key) => node.style.setProperty(key, props[key], 'important'));
+  }
+
+  function hoverDelay() {
+    const value = Number(gmGet('hoverMs', 500));
+    if (!Number.isFinite(value)) return 500;
+    return Math.min(5000, Math.max(0, Math.round(value)));
+  }
+
+  function copyRule(rule) {
+    return {
+      name: rule.name,
+      domain: rule.domain,
+      useLink: rule.useLink !== false,
+      swaps: (rule.swaps || []).map((swap) => ({ from: swap.from, to: swap.to })),
+    };
+  }
+
+  function loadRules() {
+    const saved = gmGet('hosts', null);
+    if (!Array.isArray(saved) || saved.length === 0) {
+      const seeded = DEFAULTS.map(copyRule);
+      gmSet('hosts', seeded);
+      return seeded;
+    }
+    const loaded = saved.map(copyRule);
+    let changed = false;
+    DEFAULTS.forEach((def) => {
+      const wanted = domainsOf(def);
+      const exists = loaded.some((rule) => domainsOf(rule).some((item) => wanted.some((part) => item === part || item.endsWith('.' + part) || part.endsWith('.' + item))));
+      if (exists) return;
+      loaded.push(copyRule(def));
+      changed = true;
+    });
+    if (changed) gmSet('hosts', loaded);
+    return loaded;
+  }
+
+  let rules = loadRules();
+
+  function domainsOf(rule) {
+    return String(rule.domain || '')
+      .split(/[\s,]+/)
+      .map((part) => part.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').replace(/^\*\./, '').toLowerCase())
+      .filter(Boolean);
+  }
+
+  function hostMatches(hostname, rule) {
+    const host = String(hostname || '').toLowerCase();
+    return domainsOf(rule).some((domain) => host === domain || host.endsWith('.' + domain));
+  }
+
+  function ruleFor(raw) {
+    let url;
+    try {
+      url = new URL(raw, location.href);
+    } catch (e) {
+      return null;
+    }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    for (let i = 0; i < rules.length; i += 1) {
+      if (hostMatches(url.hostname, rules[i])) return { url: url, rule: rules[i] };
+    }
+    return null;
+  }
+
+  function applySwaps(href, rule) {
+    const marker = rule.swaps && rule.swaps[0];
+    if (!marker || !marker.from || href.indexOf(marker.from) === -1) return null;
+    let next = href;
+    for (let i = 0; i < rule.swaps.length; i += 1) {
+      const swap = rule.swaps[i];
+      if (swap.from) next = next.split(swap.from).join(swap.to || '');
+    }
+    return next === href ? null : next;
+  }
+
+  function isDirectImage(raw) {
+    return /\.(jpe?g|png|gif|webp|avif|bmp)(\?|#|$)/i.test(String(raw || ''));
+  }
+
+  function directFull(href) {
+    let url;
+    try { url = new URL(href, location.href); } catch (e) { return null; }
+    const host = url.hostname.toLowerCase();
+    const imgtraffic = host === 'imgtraffic.com' || host.endsWith('.imgtraffic.com');
+    let path = url.pathname;
+    const before = path;
+    path = path.replace(/\.md\.(jpe?g|png|gif|webp|avif|bmp)$/i, '.$1');
+    path = path.replace(/\.th\.(jpe?g|png|gif|webp|avif|bmp)$/i, '.$1');
+    if (imgtraffic) {
+      path = path.replace(/\/[a-z]-(\d+)\//i, '/$1/');
+      path = path.replace(/\.(jpe?g|png|gif|webp|avif|bmp)\.html$/i, '.$1');
+    }
+    if (path === before) return null;
+    url.pathname = path;
+    return isDirectImage(url.href) ? url.href : null;
+  }
+
+  function baseDomain(hostname) {
+    const parts = String(hostname || '').toLowerCase().split('.').filter(Boolean);
+    if (parts.length <= 2) return parts.join('.');
+    return parts.slice(-2).join('.');
+  }
+
+  function pictureUrl(img) {
+    const candidates = [
+      img.currentSrc,
+      img.getAttribute('src'),
+      img.getAttribute('data-src'),
+      img.getAttribute('data-original'),
+      img.getAttribute('data-lazy-src'),
+    ];
+    for (let i = 0; i < candidates.length; i += 1) {
+      if (candidates[i] && ruleFor(candidates[i])) return candidates[i];
+    }
+    return candidates[1] || candidates[0] || '';
+  }
+
+  function chooseFull(img) {
+    const src = pictureUrl(img);
+    const found = ruleFor(src);
+    if (!found) return null;
+    let next = applySwaps(found.url.href, found.rule) || found.url.href;
+    const grown = directFull(next);
+    if (grown) return grown;
+    const link = typeof img.closest === 'function' ? img.closest('a') : null;
+    if (link) {
+      const fromLink = directFull(link.href);
+      if (fromLink) return fromLink;
+      if (found.rule.useLink !== false && isDirectImage(link.href) && link.href !== found.url.href) {
+        return link.href;
+      }
+    }
+    return next;
+  }
+
+  let popupHost = null;
+  let popupMove = null;
+  let popupWheel = null;
+
+  function closePopup() {
+    if (popupMove) document.removeEventListener('mousemove', popupMove, true);
+    if (popupWheel) document.removeEventListener('wheel', popupWheel, true);
+    popupMove = null;
+    popupWheel = null;
+    const popup = document.getElementById('kaser-full-popup');
+    if (popup) popup.remove();
+    popupHost = null;
+  }
+
+  const HOVER_DELAY = hoverDelay;
+  const pagePictureCache = new Map();
+  let hoverTimer = null;
+  let hoverToken = 0;
+  let hoverKey = null;
+
+  function knownPicture(raw) {
+    let url;
+    try { url = new URL(raw, location.href); } catch (e) { return null; }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    for (let i = 0; i < rules.length; i += 1) {
+      if (!hostMatches(url.hostname, rules[i])) continue;
+      const swapped = applySwaps(url.href, rules[i]);
+      if (swapped) return directFull(swapped) || swapped;
+      const grown = directFull(url.href);
+      if (grown) return grown;
+      if (isDirectImage(url.href)) return url.href;
+    }
+    return null;
+  }
+
+  function looksLikePicturePage(url) {
+    return /\/(show|view|fullview|image|images|photo|photos|full|pic|pics|i)\//i.test(url)
+      || /\.(jpe?g|png|gif|webp)\.html(\?|#|$)/i.test(url);
+  }
+
+  function buttonText(el) {
+    return String((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function pictureControl(node) {
+    if (!node || !node.closest) return null;
+    if (node.closest('#kaser-full-popup') || node.closest('#kaser-full-image-host')) return null;
+    const img = node.closest('img');
+    if (img && chooseFull(img)) return img;
+    return node.closest('a, button, [data-src], [data-url], [data-image], [data-full], [data-href], [onclick]');
+  }
+
+  function controlAddress(el) {
+    if (!el || el.tagName === 'IMG') return '';
+    const attr = el.getAttribute('href') || el.getAttribute('data-href') || el.getAttribute('data-src') || el.getAttribute('data-url') || el.getAttribute('data-image') || el.getAttribute('data-full') || '';
+    if (attr && attr.indexOf('javascript:') !== 0) return absoluteUrl(attr, location.href);
+    const onclick = el.getAttribute('onclick') || '';
+    const found = onclick.match(/https?:\/\/[^'"\s)]+/);
+    return found ? found[0] : '';
+  }
+
+  function pictureFromHtml(html, base) {
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const og = doc.querySelector('meta[property="og:image"], meta[name="og:image"]');
+    const ogUrl = og && absoluteUrl(og.getAttribute('content'), base);
+    if (ogUrl && isDirectImage(ogUrl)) return knownPicture(ogUrl) || ogUrl;
+    const img = doc.querySelector('#image, img.image-img, img.image-center, img.pic, center a > img');
+    if (!img) return null;
+    const src = imageSource(img, base);
+    return src ? (knownPicture(src) || src) : null;
+  }
+
+  function loadPicturePage(url) {
+    if (pagePictureCache.has(url)) return pagePictureCache.get(url);
+    const job = fetchPage(url).then((html) => pictureFromHtml(html, url)).catch(() => null);
+    pagePictureCache.set(url, job);
+    return job;
+  }
+
+  function resolveControl(el) {
+    if (!el) return Promise.resolve(null);
+    if (el.tagName === 'IMG') return Promise.resolve(chooseFull(el));
+    const raw = controlAddress(el);
+    if (!raw) return Promise.resolve(null);
+    const known = knownPicture(raw);
+    if (known && isDirectImage(known)) return Promise.resolve(known);
+    if (isDirectImage(raw) && /^pics?\s*\d+$/i.test(buttonText(el))) return Promise.resolve(raw);
+    const hostKnown = rules.some((rule) => {
+      try { return hostMatches(new URL(raw).hostname, rule); } catch (e) { return false; }
+    });
+    if ((hostKnown && looksLikePicturePage(raw)) || /^pics?\s*\d+$/i.test(buttonText(el))) {
+      return loadPicturePage(raw);
+    }
+    return Promise.resolve(null);
+  }
+
+  function showPopup(url, pointer) {
+    if (!url) return;
+    const host = document.createElement('div');
+    host.id = 'kaser-full-popup';
+    host.setAttribute('popover', 'manual');
+    lockStyle(host, {
+      position: 'fixed',
+      inset: '0',
+      width: '100vw',
+      height: '100vh',
+      margin: '0',
+      padding: '0',
+      border: '0',
+      background: 'transparent',
+      'pointer-events': 'none',
+      'z-index': '2147483646',
+      transform: 'none',
+      display: 'block',
+      overflow: 'visible',
+    });
+    const shadow = host.attachShadow({ mode: 'open' });
+    const style = document.createElement('style');
+    style.textContent = 'img{position:fixed;margin:0;padding:0;border:0;background:transparent;box-shadow:none;max-width:none;max-height:none;pointer-events:auto;cursor:zoom-out;}';
+    const view = document.createElement('img');
+    view.alt = '';
+    view.referrerPolicy = 'no-referrer';
+    let scale = 1;
+    let pointerX = pointer ? pointer.x : window.innerWidth / 2;
+    let pointerY = pointer ? pointer.y : window.innerHeight / 2;
+
+    function place() {
+      const naturalWidth = view.naturalWidth;
+      const naturalHeight = view.naturalHeight;
+      if (!naturalWidth || !naturalHeight) return;
+      const viewWidth = window.innerWidth;
+      const viewHeight = window.innerHeight;
+      const drawnWidth = naturalWidth * scale;
+      const drawnHeight = naturalHeight * scale;
+      const extraX = drawnWidth - viewWidth;
+      const extraY = drawnHeight - viewHeight;
+      const ratioX = viewWidth ? Math.min(1, Math.max(0, pointerX / viewWidth)) : 0.5;
+      const ratioY = viewHeight ? Math.min(1, Math.max(0, pointerY / viewHeight)) : 0.5;
+      const left = extraX > 0 ? -extraX * ratioX : (viewWidth - drawnWidth) / 2;
+      const top = extraY > 0 ? -extraY * ratioY : (viewHeight - drawnHeight) / 2;
+      view.style.setProperty('left', left + 'px', 'important');
+      view.style.setProperty('top', top + 'px', 'important');
+      view.style.setProperty('width', drawnWidth + 'px', 'important');
+      view.style.setProperty('height', drawnHeight + 'px', 'important');
+    }
+
+    view.addEventListener('load', place);
+    view.addEventListener('error', () => closePopup());
+    popupMove = (event) => {
+      pointerX = event.clientX;
+      pointerY = event.clientY;
+      place();
+    };
+    popupWheel = (event) => {
+      if (!document.getElementById('kaser-full-popup')) return;
+      event.preventDefault();
+      pointerX = event.clientX;
+      pointerY = event.clientY;
+      const fit = view.naturalWidth ? Math.min(window.innerWidth / view.naturalWidth, window.innerHeight / view.naturalHeight, 1) : 1;
+      scale = Math.min(4, Math.max(fit, scale + (event.deltaY < 0 ? 0.12 : -0.12)));
+      place();
+    };
+    document.addEventListener('mousemove', popupMove, true);
+    document.addEventListener('wheel', popupWheel, { capture: true, passive: false });
+    shadow.appendChild(style);
+    shadow.appendChild(view);
+    view.src = url;
+    document.documentElement.appendChild(host);
+    try { host.showPopover(); } catch (e) {}
+    if (view.complete) place();
+  }
+
+  function openPopup(img, pointer) {
+    const full = chooseFull(img);
+    if (!full) return;
+    closePopup();
+    popupHost = img;
+    showPopup(full, pointer);
+  }
+
+  function watch() {
+    const root = document.documentElement;
+    if (!root || root.dataset.kaserFullWatch) return;
+    root.dataset.kaserFullWatch = '1';
+    const cursorStyle = document.createElement('style');
+    cursorStyle.textContent = [
+      '.kaser-zoom{cursor:zoom-in !important;}',
+    ].join('');
+    document.documentElement.appendChild(cursorStyle);
+
+    function cancelHover() {
+      hoverToken += 1;
+      if (hoverTimer) clearTimeout(hoverTimer);
+      hoverTimer = null;
+    }
+
+    function interesting(el) {
+      if (!el) return false;
+      if (el.tagName === 'IMG') return !!chooseFull(el);
+      const raw = controlAddress(el);
+      if (!raw) return false;
+      if (knownPicture(raw)) return true;
+      if (/^pics?\s*\d+$/i.test(buttonText(el))) return true;
+      try {
+        const host = new URL(raw).hostname;
+        return rules.some((rule) => hostMatches(host, rule)) && (isDirectImage(raw) || looksLikePicturePage(raw));
+      } catch (e) {
+        return false;
+      }
+    }
+
+    document.addEventListener('mouseover', (event) => {
+      if (document.getElementById('kaser-full-popup')) return;
+      const el = pictureControl(event.target);
+      if (!interesting(el)) return;
+      if (el.classList) el.classList.add('kaser-zoom');
+      if (el === hoverKey) return;
+      cancelHover();
+      const token = hoverToken;
+      hoverKey = el;
+      const pointer = { x: event.clientX, y: event.clientY };
+      hoverTimer = setTimeout(() => {
+        resolveControl(el).then((url) => {
+          if (token !== hoverToken || !url) return;
+          if (document.getElementById('kaser-full-popup')) return;
+          closePopup();
+          popupHost = el;
+          showPopup(url, pointer);
+        });
+      }, hoverDelay());
+    }, true);
+
+    document.addEventListener('mouseout', (event) => {
+      if (document.getElementById('kaser-full-popup')) return;
+      if (!hoverKey) return;
+      if (event.relatedTarget && hoverKey.contains && hoverKey.contains(event.relatedTarget)) return;
+      cancelHover();
+      hoverKey = null;
+    }, true);
+
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') closePopup();
+    }, true);
+
+    document.addEventListener('click', (event) => {
+      const popup = document.getElementById('kaser-full-popup');
+      if (!popup) return;
+      const path = event.composedPath ? event.composedPath() : [];
+      if (path.some((node) => node && node.id === 'kaser-full-image-host')) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      closePopup();
+    }, true);
+  }
+
+  function isSettingsPage() {
+    return /full-image-hosts\.html/i.test(location.pathname);
+  }
+
+  const SKIP_HOST = /(^|\.)(gstatic|googleapis|googleusercontent|ggpht|fbcdn|twimg|gravatar|doubleclick|googlesyndication|jsdelivr|bootstrapcdn|jquery|wikimedia|ytimg|wp\.com)\./i;
+  const SKIP_PATH = /sprite|emoji|icon|logo|avatar|badge|button|pixel|blank|spacer|1x1|favicon|smiley|spinner|loading/i;
+
+  function absoluteUrl(raw, base) {
+    if (!raw || raw.indexOf('data:') === 0 || raw.indexOf('blob:') === 0) return '';
+    try {
+      const url = new URL(raw, base);
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
+      return url.href;
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function usefulImage(url) {
+    let parsed;
+    try { parsed = new URL(url); } catch (e) { return false; }
+    if (!isDirectImage(url)) return false;
+    if (SKIP_HOST.test(parsed.hostname)) return false;
+    if (SKIP_PATH.test(parsed.pathname)) return false;
+    return true;
+  }
+
+  function imageSource(img, base) {
+    const attrs = ['data-src', 'data-original', 'data-lazy-src', 'data-url', 'src'];
+    for (let i = 0; i < attrs.length; i += 1) {
+      const abs = absoluteUrl(img.getAttribute(attrs[i]), base);
+      if (usefulImage(abs)) return abs;
+    }
+    const srcset = img.getAttribute('srcset') || img.getAttribute('data-srcset') || '';
+    const first = srcset.split(',')[0].trim().split(/\s+/)[0];
+    const abs = absoluteUrl(first, base);
+    return usefulImage(abs) ? abs : '';
+  }
+
+  function inferSwap(src, full) {
+    let leftUrl;
+    let rightUrl;
+    try {
+      leftUrl = new URL(src);
+      rightUrl = new URL(full);
+    } catch (e) {
+      return null;
+    }
+    if (baseDomain(leftUrl.hostname) !== baseDomain(rightUrl.hostname)) return null;
+    const left = leftUrl.pathname;
+    const right = rightUrl.pathname;
+    let start = 0;
+    while (start < left.length && start < right.length && left.charAt(start) === right.charAt(start)) start += 1;
+    let end = 0;
+    while (
+      end < left.length - start &&
+      end < right.length - start &&
+      left.charAt(left.length - 1 - end) === right.charAt(right.length - 1 - end)
+    ) end += 1;
+    const from = left.slice(start, left.length - end);
+    const to = right.slice(start, right.length - end);
+    if (!from || from === to || from.length > 32 || to.length > 32) return null;
+    if (/^[a-f0-9-]{6,}$/i.test(from) || /^\d+$/.test(from)) return null;
+    return { from: from, to: to };
+  }
+
+  function discoverFromDocument(doc, base) {
+    const buckets = new Map();
+    let pageHost = '';
+    try { pageHost = baseDomain(new URL(base).hostname); } catch (e) {}
+    doc.querySelectorAll('img').forEach((img) => {
+      const width = Number(img.getAttribute('width') || 0);
+      const height = Number(img.getAttribute('height') || 0);
+      if (width && height && width < 48 && height < 48) return;
+      const src = imageSource(img, base);
+      if (!src) return;
+      const link = typeof img.closest === 'function' ? img.closest('a') : null;
+      const href = link ? absoluteUrl(link.getAttribute('href'), base) : '';
+      const domain = baseDomain(new URL(src).hostname);
+      if (!domain) return;
+      if (!buckets.has(domain)) buckets.set(domain, { linked: 0, plain: 0, swap: null, page: domain === pageHost });
+      const bucket = buckets.get(domain);
+      if (href && usefulImage(href) && href !== src) {
+        bucket.linked += 1;
+        if (!bucket.swap) bucket.swap = inferSwap(src, href);
+      } else {
+        bucket.plain += 1;
+      }
+    });
+    const found = [];
+    buckets.forEach((bucket, domain) => {
+      if (bucket.page && bucket.linked === 0 && bucket.plain < 3) return;
+      found.push({
+        name: domain.split('.')[0],
+        domain: domain,
+        useLink: true,
+        swaps: bucket.swap ? [bucket.swap] : [],
+      });
+    });
+    return found;
+  }
+
+  function covered(domain) {
+    return rules.some((rule) => domainsOf(rule).some((item) => item === domain || domain.endsWith('.' + item) || item.endsWith('.' + domain)));
+  }
+
+  function mergeDiscovered(found) {
+    const added = [];
+    found.forEach((draft) => {
+      if (covered(draft.domain)) return;
+      let name = draft.name;
+      let n = 2;
+      while (rules.some((rule) => String(rule.name).toLowerCase() === name.toLowerCase())) {
+        name = draft.name + String(n);
+        n += 1;
+      }
+      rules.push({ name: name, domain: draft.domain, useLink: true, swaps: draft.swaps || [] });
+      added.push(draft.domain);
+    });
+    if (added.length) gmSet('hosts', rules);
+    return added;
+  }
+
+  function fetchPage(url) {
+    return new Promise((resolve, reject) => {
+      if (typeof GM_xmlhttpRequest !== 'function') {
+        reject(new Error('missing'));
+        return;
+      }
+      GM_xmlhttpRequest({
+        method: 'GET',
+        url: url,
+        timeout: 20000,
+        onload: (res) => {
+          if (res.status >= 200 && res.status < 400) resolve(res.responseText || '');
+          else reject(new Error('status'));
+        },
+        onerror: () => reject(new Error('network')),
+        ontimeout: () => reject(new Error('timeout')),
+      });
+    });
+  }
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text != null) node.textContent = text;
+    return node;
+  }
+
+  function drawWindow() {
+    const oldHost = document.getElementById('kaser-full-image-host');
+    if (oldHost) oldHost.remove();
+    const host = document.createElement('div');
+    host.id = 'kaser-full-image-host';
+    lockStyle(host, {
+      position: 'fixed',
+      top: '12px',
+      right: '12px',
+      left: 'auto',
+      bottom: 'auto',
+      width: '340px',
+      'max-width': 'calc(100vw - 24px)',
+      'max-height': 'calc(100vh - 24px)',
+      margin: '0',
+      padding: '0',
+      border: '0',
+      background: 'transparent',
+      transform: 'none',
+      display: 'block',
+      overflow: 'auto',
+      'z-index': '2147483647',
+    });
+    const shadow = host.attachShadow({ mode: 'open' });
+    const style = document.createElement('style');
+    style.textContent = [
+      ':host{all:initial;}',
+      '.panel{box-sizing:border-box;width:100%;background:#14161b;color:#f4f6fa;border:1px solid #6d788c;border-radius:10px;box-shadow:0 16px 40px rgba(0,0,0,.6);font:13px/1.35 Segoe UI,Tahoma,sans-serif;padding:12px;}',
+      '.panel *{box-sizing:border-box;}',
+      '.panel h1{margin:0;font-size:16px;color:#fff;font-weight:700;}',
+      '.panel h2{margin:0 0 4px;font-size:14px;color:#fff;font-weight:700;}',
+      '.panel p{margin:4px 0;color:#d7dde8;}',
+      '.panel .row{display:flex;justify-content:space-between;gap:8px;align-items:center;}',
+      '.panel .box{background:#22262e;border:1px solid #4a5568;border-radius:8px;padding:10px;margin-top:8px;}',
+      '.panel label{display:block;margin-top:8px;font-weight:700;color:#fff;}',
+      '.panel input{width:100%;font:inherit;padding:7px 8px;border-radius:7px;border:1px solid #8b97ad;background:#2c3340;color:#fff;}',
+      '.panel input::placeholder{color:#b7c0d0;}',
+      '.panel button{border:1px solid #8eb6ff;border-radius:7px;padding:6px 10px;font:inherit;cursor:pointer;background:#3d84f5;color:#fff;}',
+      '.panel button.alt{background:#3a4354;color:#fff;border:1px solid #a8b3c7;}',
+      '.panel .actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;}',
+      '.panel .site{padding:6px 0;border-top:1px solid #4a5568;color:#f4f6fa;}',
+      '.panel .url{word-break:break-all;background:#2c3340;color:#f4f6fa;border:1px solid #6d788c;border-radius:7px;padding:6px;margin-top:4px;}',
+      '.panel .ok{color:#9aebbb;font-weight:700;}',
+      '.panel .bad{color:#ffc2b8;font-weight:700;}',
+    ].join('');
+    shadow.appendChild(style);
+    const root = document.createElement('div');
+    root.className = 'panel';
+    shadow.appendChild(root);
+
+    const top = el('div', 'row');
+    top.appendChild(el('h1', null, 'Full pictures'));
+    if (!isSettingsPage()) {
+      const close = el('button', 'alt', 'Close');
+      close.addEventListener('click', () => host.remove());
+      top.appendChild(close);
+    }
+    root.appendChild(top);
+    root.appendChild(el('p', null, 'Hover a picture to enlarge it. Click the enlarged picture to close it.'));
+    const delayLabel = el('label', null, 'Hover delay (milliseconds)');
+    const delayInput = document.createElement('input');
+    delayInput.type = 'number';
+    delayInput.min = '0';
+    delayInput.max = '5000';
+    delayInput.value = String(hoverDelay());
+    delayLabel.appendChild(delayInput);
+    root.appendChild(delayLabel);
+    delayInput.addEventListener('change', () => {
+      const next = Math.min(5000, Math.max(0, Math.round(Number(delayInput.value) || 0)));
+      gmSet('hoverMs', next);
+      delayInput.value = String(next);
+    });
+
+    const findBox = el('div', 'box');
+    findBox.appendChild(el('h2', null, 'Add sites from a link'));
+    findBox.appendChild(el('p', null, 'Paste a page link. Picture sites are added for you.'));
+    const pageInput = document.createElement('input');
+    pageInput.placeholder = 'https://example.com/page';
+    findBox.appendChild(pageInput);
+    const findActions = el('div', 'actions');
+    const findButton = el('button', null, 'Find sites');
+    const thisPageButton = el('button', 'alt', 'This page');
+    findActions.appendChild(findButton);
+    findActions.appendChild(thisPageButton);
+    findBox.appendChild(findActions);
+    const findMessage = el('p', null, '');
+    findBox.appendChild(findMessage);
+    root.appendChild(findBox);
+
+    const listBox = el('div', 'box');
+    listBox.appendChild(el('h2', null, 'Saved sites'));
+    const list = el('div');
+    listBox.appendChild(list);
+    root.appendChild(listBox);
+
+    function renderList() {
+      list.textContent = '';
+      rules.forEach((rule, index) => {
+        const item = el('div', 'site');
+        item.appendChild(el('b', null, rule.name + ' - ' + rule.domain));
+        const remove = el('button', 'alt', 'Delete');
+        remove.addEventListener('click', () => {
+          rules.splice(index, 1);
+          gmSet('hosts', rules);
+          renderList();
+        });
+        item.appendChild(remove);
+        list.appendChild(item);
+      });
+    }
+
+    function showFound(added) {
+      renderList();
+      if (!added.length) {
+        findMessage.className = 'bad';
+        findMessage.textContent = 'No new picture sites found.';
+        return;
+      }
+      findMessage.className = 'ok';
+      findMessage.textContent = 'Added: ' + added.join(', ');
+    }
+
+    thisPageButton.addEventListener('click', () => {
+      if (isSettingsPage()) {
+        findMessage.className = 'bad';
+        findMessage.textContent = 'Open the picture page first, then use This page.';
+        return;
+      }
+      showFound(mergeDiscovered(discoverFromDocument(document, location.href)));
+    });
+
+    findButton.addEventListener('click', () => {
+      const raw = pageInput.value.trim();
+      if (!raw) {
+        findMessage.className = 'bad';
+        findMessage.textContent = 'Paste a page link first.';
+        return;
+      }
+      let pageUrl;
+      try { pageUrl = new URL(raw).href; } catch (e) {
+        findMessage.className = 'bad';
+        findMessage.textContent = 'That is not a link.';
+        return;
+      }
+      findMessage.className = '';
+      findMessage.textContent = 'Looking...';
+      const here = pageUrl.split('#')[0] === location.href.split('#')[0];
+      const finish = (doc) => showFound(mergeDiscovered(discoverFromDocument(doc, pageUrl)));
+      if (here && !isSettingsPage()) {
+        finish(document);
+        return;
+      }
+      fetchPage(pageUrl).then((html) => {
+        finish(new DOMParser().parseFromString(html, 'text/html'));
+      }).catch(() => {
+        findMessage.className = 'bad';
+        findMessage.textContent = 'Could not open that page.';
+      });
+    });
+
+    renderList();
+    document.documentElement.appendChild(host);
+  }
+
+  function openWindow() {
+    const ready = () => {
+      const old = document.getElementById('kaser-full-image-host');
+      if (old) old.remove();
+      drawWindow();
+    };
+    if (document.body) ready();
+    else document.addEventListener('DOMContentLoaded', ready, { once: true });
+  }
+
+  try {
+    if (typeof GM_registerMenuCommand === 'function') {
+      GM_registerMenuCommand('Open image host settings', openWindow);
+    }
+  } catch (e) {}
+
+  function boot() {
+    if (isSettingsPage()) {
+      const ready = () => {
+        document.body.textContent = '';
+        document.body.style.margin = '0';
+        drawWindow();
+      };
+      if (document.body) ready();
+      else document.addEventListener('DOMContentLoaded', ready, { once: true });
+      return;
+    }
+    if (document.documentElement) watch();
+    else document.addEventListener('DOMContentLoaded', watch, { once: true });
+  }
+
+  try { boot(); } catch (e) {}
+})();
