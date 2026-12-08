@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Full image instead of thumbnail
 // @namespace    kaser.full-image-hosts
-// @version      2.5.0
+// @version      2.6.0
 // @description  Hover a saved-site thumbnail to enlarge the picture. Click the enlarged picture to close it.
 // @updateURL    https://raw.githubusercontent.com/kaser4/full-image-hosts/main/full-image-hosts.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaser4/full-image-hosts/main/full-image-hosts.user.js
@@ -255,7 +255,7 @@
 
   function pictureControl(node) {
     if (!node || !node.closest) return null;
-    if (node.closest('#kaser-full-popup') || node.closest('#kaser-full-image-host')) return null;
+    if (node.closest('#kaser-full-popup') || node.closest('#kaser-full-image-host') || node.closest('#kaser-full-image-saved')) return null;
     const img = node.closest('img');
     if (img && chooseFull(img)) return img;
     return node.closest('a, button, [data-src], [data-url], [data-image], [data-full], [data-href], [onclick]');
@@ -457,7 +457,7 @@
       const popup = document.getElementById('kaser-full-popup');
       if (!popup) return;
       const path = event.composedPath ? event.composedPath() : [];
-      if (path.some((node) => node && node.id === 'kaser-full-image-host')) return;
+      if (path.some((node) => node && (node.id === 'kaser-full-image-host' || node.id === 'kaser-full-image-saved'))) return;
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
@@ -615,6 +615,85 @@
     return node;
   }
 
+  function panelCss() {
+    return [
+      ':host{all:initial;}',
+      '.panel{box-sizing:border-box;width:100%;background:#14161b;color:#f4f6fa;border:1px solid #6d788c;border-radius:10px;box-shadow:0 16px 40px rgba(0,0,0,.6);font:13px/1.35 Segoe UI,Tahoma,sans-serif;padding:12px;}',
+      '.panel *{box-sizing:border-box;}',
+      '.panel h1{margin:0;font-size:16px;color:#fff;font-weight:700;}',
+      '.panel h2{margin:0 0 4px;font-size:14px;color:#fff;font-weight:700;}',
+      '.panel p{margin:4px 0;color:#d7dde8;}',
+      '.panel .row{display:flex;justify-content:space-between;gap:8px;align-items:center;}',
+      '.panel .box{background:#22262e;border:1px solid #4a5568;border-radius:8px;padding:10px;margin-top:8px;}',
+      '.panel label{display:block;margin-top:8px;font-weight:700;color:#fff;}',
+      '.panel input{width:100%;font:inherit;padding:7px 8px;border-radius:7px;border:1px solid #8b97ad;background:#2c3340;color:#fff;}',
+      '.panel input::placeholder{color:#b7c0d0;}',
+      '.panel button{border:1px solid #8eb6ff;border-radius:7px;padding:6px 10px;font:inherit;cursor:pointer;background:#3d84f5;color:#fff;}',
+      '.panel button.alt{background:#3a4354;color:#fff;border:1px solid #a8b3c7;}',
+      '.panel .actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;}',
+      '.panel .site{display:flex;justify-content:space-between;gap:8px;align-items:center;padding:6px 0;border-top:1px solid #4a5568;color:#f4f6fa;}',
+      '.panel .url{word-break:break-all;background:#2c3340;color:#f4f6fa;border:1px solid #6d788c;border-radius:7px;padding:6px;margin-top:4px;}',
+      '.panel .ok{color:#9aebbb;font-weight:700;}',
+      '.panel .bad{color:#ffc2b8;font-weight:700;}',
+    ].join('');
+  }
+
+  function drawSavedWindow() {
+    const old = document.getElementById('kaser-full-image-saved');
+    if (old) old.remove();
+    const host = document.createElement('div');
+    host.id = 'kaser-full-image-saved';
+    lockStyle(host, {
+      position: 'fixed',
+      top: '12px',
+      left: '12px',
+      right: 'auto',
+      bottom: 'auto',
+      width: '340px',
+      'max-width': 'calc(100vw - 24px)',
+      'max-height': 'calc(100vh - 24px)',
+      margin: '0',
+      padding: '0',
+      border: '0',
+      background: 'transparent',
+      transform: 'none',
+      display: 'block',
+      overflow: 'auto',
+      'z-index': '2147483647',
+    });
+    const shadow = host.attachShadow({ mode: 'open' });
+    const style = document.createElement('style');
+    style.textContent = panelCss();
+    shadow.appendChild(style);
+    const root = document.createElement('div');
+    root.className = 'panel';
+    shadow.appendChild(root);
+    const top = el('div', 'row');
+    top.appendChild(el('h1', null, 'Saved sites'));
+    const close = el('button', 'alt', 'Close');
+    close.addEventListener('click', () => host.remove());
+    top.appendChild(close);
+    root.appendChild(top);
+    const list = el('div');
+    root.appendChild(list);
+    if (!rules.length) {
+      list.appendChild(el('p', null, 'No saved sites.'));
+    }
+    rules.forEach((rule, index) => {
+      const item = el('div', 'site');
+      item.appendChild(el('b', null, rule.name + ' - ' + rule.domain));
+      const remove = el('button', 'alt', 'Delete');
+      remove.addEventListener('click', () => {
+        rules.splice(index, 1);
+        gmSet('hosts', rules);
+        drawSavedWindow();
+      });
+      item.appendChild(remove);
+      list.appendChild(item);
+    });
+    document.documentElement.appendChild(host);
+  }
+
   function drawWindow() {
     const oldHost = document.getElementById('kaser-full-image-host');
     if (oldHost) oldHost.remove();
@@ -640,26 +719,7 @@
     });
     const shadow = host.attachShadow({ mode: 'open' });
     const style = document.createElement('style');
-    style.textContent = [
-      ':host{all:initial;}',
-      '.panel{box-sizing:border-box;width:100%;background:#14161b;color:#f4f6fa;border:1px solid #6d788c;border-radius:10px;box-shadow:0 16px 40px rgba(0,0,0,.6);font:13px/1.35 Segoe UI,Tahoma,sans-serif;padding:12px;}',
-      '.panel *{box-sizing:border-box;}',
-      '.panel h1{margin:0;font-size:16px;color:#fff;font-weight:700;}',
-      '.panel h2{margin:0 0 4px;font-size:14px;color:#fff;font-weight:700;}',
-      '.panel p{margin:4px 0;color:#d7dde8;}',
-      '.panel .row{display:flex;justify-content:space-between;gap:8px;align-items:center;}',
-      '.panel .box{background:#22262e;border:1px solid #4a5568;border-radius:8px;padding:10px;margin-top:8px;}',
-      '.panel label{display:block;margin-top:8px;font-weight:700;color:#fff;}',
-      '.panel input{width:100%;font:inherit;padding:7px 8px;border-radius:7px;border:1px solid #8b97ad;background:#2c3340;color:#fff;}',
-      '.panel input::placeholder{color:#b7c0d0;}',
-      '.panel button{border:1px solid #8eb6ff;border-radius:7px;padding:6px 10px;font:inherit;cursor:pointer;background:#3d84f5;color:#fff;}',
-      '.panel button.alt{background:#3a4354;color:#fff;border:1px solid #a8b3c7;}',
-      '.panel .actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;}',
-      '.panel .site{padding:6px 0;border-top:1px solid #4a5568;color:#f4f6fa;}',
-      '.panel .url{word-break:break-all;background:#2c3340;color:#f4f6fa;border:1px solid #6d788c;border-radius:7px;padding:6px;margin-top:4px;}',
-      '.panel .ok{color:#9aebbb;font-weight:700;}',
-      '.panel .bad{color:#ffc2b8;font-weight:700;}',
-    ].join('');
+    style.textContent = panelCss();
     shadow.appendChild(style);
     const root = document.createElement('div');
     root.className = 'panel';
@@ -682,6 +742,11 @@
     delayInput.value = String(hoverDelay());
     delayLabel.appendChild(delayInput);
     root.appendChild(delayLabel);
+    const savedActions = el('div', 'actions');
+    const savedButton = el('button', 'alt', 'Saved sites');
+    savedButton.addEventListener('click', () => drawSavedWindow());
+    savedActions.appendChild(savedButton);
+    root.appendChild(savedActions);
     delayInput.addEventListener('change', () => {
       const next = Math.min(5000, Math.max(0, Math.round(Number(delayInput.value) || 0)));
       gmSet('hoverMs', next);
@@ -704,30 +769,8 @@
     findBox.appendChild(findMessage);
     root.appendChild(findBox);
 
-    const listBox = el('div', 'box');
-    listBox.appendChild(el('h2', null, 'Saved sites'));
-    const list = el('div');
-    listBox.appendChild(list);
-    root.appendChild(listBox);
-
-    function renderList() {
-      list.textContent = '';
-      rules.forEach((rule, index) => {
-        const item = el('div', 'site');
-        item.appendChild(el('b', null, rule.name + ' - ' + rule.domain));
-        const remove = el('button', 'alt', 'Delete');
-        remove.addEventListener('click', () => {
-          rules.splice(index, 1);
-          gmSet('hosts', rules);
-          renderList();
-        });
-        item.appendChild(remove);
-        list.appendChild(item);
-      });
-    }
-
     function showFound(added) {
-      renderList();
+      if (document.getElementById('kaser-full-image-saved')) drawSavedWindow();
       if (!added.length) {
         findMessage.className = 'bad';
         findMessage.textContent = 'No new picture sites found.';
@@ -775,7 +818,6 @@
       });
     });
 
-    renderList();
     document.documentElement.appendChild(host);
   }
 
