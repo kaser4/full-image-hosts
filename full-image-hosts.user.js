@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Full image instead of thumbnail
 // @namespace    kaser.full-image-hosts
-// @version      2.8.0
-// @description  Hover a saved-site thumbnail to enlarge the picture. Click the enlarged picture to close it.
+// @version      2.9.0
+// @description  Hover a saved-site thumbnail to enlarge the picture. On IMDb, hover any poster or photo. Click the enlarged picture to close it.
 // @updateURL    https://raw.githubusercontent.com/kaser4/full-image-hosts/main/full-image-hosts.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaser4/full-image-hosts/main/full-image-hosts.user.js
 // @match        *://*/*
@@ -206,7 +206,35 @@
     return candidates[1] || candidates[0] || '';
   }
 
+  function onImdb() {
+    const host = location.hostname.toLowerCase();
+    return host === 'imdb.com' || host.endsWith('.imdb.com');
+  }
+
+  function imdbFull(raw) {
+    if (!onImdb() || !raw || String(raw).indexOf('data:') === 0) return null;
+    let url;
+    try { url = new URL(raw, location.href); } catch (e) { return null; }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    const host = url.hostname.toLowerCase();
+    const amazon = host === 'media-amazon.com' || host.endsWith('.media-amazon.com') || host.endsWith('.ssl-images-amazon.com') || host.endsWith('.media-imdb.com');
+    if (!amazon || !/\/images\/[MI]\//i.test(url.pathname)) return null;
+    if (/nopicture|no-poster|placeholder|sprite|favicon|logo|icon|pixel|blank|spinner/i.test(url.pathname)) return null;
+    let path = url.pathname;
+    if (/@?\._V1/i.test(path)) path = path.replace(/(@?\._V1).*?(\.[a-z0-9]+)$/i, '$1_.jpg');
+    url.pathname = path;
+    url.search = '';
+    url.hash = '';
+    return url.href;
+  }
+
   function chooseFull(img) {
+    const width = Number(img.getAttribute('width') || 0);
+    const height = Number(img.getAttribute('height') || 0);
+    if (!(width && height && width < 48 && height < 48)) {
+      const imdb = imdbFull(pictureUrl(img)) || imdbFull(img.currentSrc);
+      if (imdb) return imdb;
+    }
     const src = pictureUrl(img);
     const found = ruleFor(src);
     if (!found) return null;
