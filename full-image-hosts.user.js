@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Full image instead of thumbnail
 // @namespace    kaser.full-image-hosts
-// @version      2.10.0
-// @description  Hover a saved-site thumbnail to enlarge the picture. On IMDb, X, and Twitter, hover any picture. Click the enlarged picture to close it.
+// @version      2.11.0
+// @description  Hover a saved shop or picture site to enlarge the picture. Amazon and AliExpress thumbnails open at full size. Click the enlarged picture to close it.
 // @updateURL    https://raw.githubusercontent.com/kaser4/full-image-hosts/main/full-image-hosts.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaser4/full-image-hosts/main/full-image-hosts.user.js
 // @match        *://*/*
@@ -61,6 +61,20 @@
       useLink: true,
       swaps: [],
     },
+    {
+      name: 'Amazon',
+      domain: 'amazon.com, amazon.co.uk, amazon.sa, amazon.ae, amazon.eg, amazon.de, amazon.fr, amazon.it, amazon.es, amazon.nl, amazon.se, amazon.pl, amazon.com.be, amazon.com.tr, amazon.ca, amazon.com.mx, amazon.com.br, amazon.com.au, amazon.co.jp, amazon.in, amazon.sg, amazon.cn, media-amazon.com, ssl-images-amazon.com, images-amazon.com',
+      useLink: true,
+      grow: true,
+      swaps: [],
+    },
+    {
+      name: 'AliExpress',
+      domain: 'aliexpress.com, aliexpress.ru, aliexpress.us, alicdn.com, aliexpress-media.com',
+      useLink: true,
+      grow: true,
+      swaps: [],
+    },
   ];
 
   function gmGet(key, fallback) {
@@ -92,6 +106,7 @@
       name: rule.name,
       domain: rule.domain,
       useLink: rule.useLink !== false,
+      grow: rule.grow === true,
       swaps: (rule.swaps || []).map((swap) => ({ from: swap.from, to: swap.to })),
     };
   }
@@ -117,6 +132,11 @@
       const missing = wanted.filter((part) => !have.some((item) => item === part || item.endsWith('.' + part) || part.endsWith('.' + item)));
       if (missing.length) {
         existing.domain = have.concat(missing).join(', ');
+        changed = true;
+      }
+      const classic = existing.swaps && existing.swaps[0] && existing.swaps[0].from;
+      if (def.grow && existing.grow !== true && !classic) {
+        existing.grow = true;
         changed = true;
       }
     });
@@ -189,7 +209,9 @@
   function baseDomain(hostname) {
     const parts = String(hostname || '').toLowerCase().split('.').filter(Boolean);
     if (parts.length <= 2) return parts.join('.');
-    return parts.slice(-2).join('.');
+    const tail = parts.slice(-2).join('.');
+    if (/^(co|com|net|org|gov|ac|edu|ne|or)\.[a-z]{2}$/.test(tail)) return parts.slice(-3).join('.');
+    return tail;
   }
 
   function pictureUrl(img) {
@@ -264,6 +286,105 @@
     return url.href;
   }
 
+  function pageSaved() {
+    return rules.some((rule) => rule.grow && hostMatches(location.hostname, rule));
+  }
+
+  function shopAllowed(raw) {
+    if (pageSaved()) return true;
+    const found = ruleFor(raw);
+    return !!(found && found.rule.grow);
+  }
+
+  function pictureCandidates(img) {
+    const found = [];
+    function push(raw, score) {
+      const abs = absoluteUrl(raw, location.href);
+      if (!abs) return;
+      found.push({ url: abs, score: score });
+    }
+    ['data-old-hires', 'data-a-hires', 'data-zoom-image', 'data-large', 'data-full', 'data-hires', 'data-original'].forEach((name) => {
+      push(img.getAttribute(name), 2000000);
+    });
+    const dynamic = img.getAttribute('data-a-dynamic-image');
+    if (dynamic) {
+      try {
+        const data = JSON.parse(dynamic);
+        Object.keys(data).forEach((key) => {
+          const pair = data[key];
+          const w = Array.isArray(pair) ? Number(pair[0]) || 0 : 0;
+          const h = Array.isArray(pair) ? Number(pair[1]) || 0 : 0;
+          push(key, w * h);
+        });
+      } catch (e) {}
+    }
+    const srcset = img.getAttribute('srcset') || img.getAttribute('data-srcset') || '';
+    srcset.split(',').forEach((part) => {
+      const bits = part.trim().split(/\s+/);
+      if (!bits[0]) return;
+      const desc = bits[1] || '';
+      let score = 1;
+      if (/^\d+w$/i.test(desc)) score = parseInt(desc, 10);
+      else if (/^\d+(\.\d+)?x$/i.test(desc)) score = Math.round(parseFloat(desc) * 1000);
+      push(bits[0], score);
+    });
+    push(img.currentSrc, (img.naturalWidth || 0) * (img.naturalHeight || 0) || 10);
+    ['data-lazy-src', 'data-src', 'src'].forEach((name) => push(img.getAttribute(name), 5));
+    return found;
+  }
+
+  function growUrl(raw) {
+    let url;
+    try { url = new URL(raw, location.href); } catch (e) { return null; }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    const before = url.href;
+    let path = url.pathname;
+    if (/\/images\/I\//i.test(path) && /\._(?:AC|SX|SY|SL|SS|SR|UL|UX|UY|CR|QL|FM)/i.test(path)) {
+      path = path.replace(/\._(?:AC|SX|SY|SL|SS|SR|UL|UX|UY|CR|QL|FM)[^/]*(\.[a-z0-9]+)$/i, '$1');
+    }
+    path = path.replace(/\.(jpe?g|png|gif|webp|avif)_\d+x\d+.*$/i, '.$1');
+    path = path.replace(/\.(jpe?g|png|gif|webp|avif)_[qQ]\d+.*$/i, '.$1');
+    path = path.replace(/(\.(?:jpe?g|png|gif|webp|avif))!\d+x\d+.*$/i, '$1');
+    path = path.replace(/(\.(?:jpe?g|png|gif|webp|avif))@.*$/i, '$1');
+    path = path.replace(/_\d{2,4}x\d{0,4}(?=\.(?:jpe?g|png|gif|webp|avif|bmp)$)/i, '');
+    url.pathname = path;
+    ['width', 'height', 'w', 'h', 'sw', 'sh', 'imwidth', 'imheight'].forEach((key) => url.searchParams.delete(key));
+    url.hash = '';
+    if (url.href === before) return null;
+    return url.href;
+  }
+
+  function shopFull(img) {
+    if (!img) return null;
+    const candidates = pictureCandidates(img);
+    if (!candidates.length) return null;
+    if (!pageSaved() && !candidates.some((item) => shopAllowed(item.url))) return null;
+    let best = '';
+    let bestScore = -1;
+    let grew = false;
+    candidates.forEach((item) => {
+      if (!pageSaved() && !shopAllowed(item.url)) return;
+      if (!item.url || /\.svg(\?|#|$)/i.test(item.url) || SKIP_PATH.test(item.url)) return;
+      const grown = growUrl(item.url);
+      const next = grown || item.url;
+      let score = item.score;
+      if (grown) score += 1000000;
+      if (score > bestScore) {
+        bestScore = score;
+        best = next;
+        grew = !!grown;
+      }
+    });
+    if (!best) return null;
+    if (!grew) {
+      const box = img.getBoundingClientRect();
+      const w = img.naturalWidth || box.width || Number(img.getAttribute('width')) || 0;
+      const h = img.naturalHeight || box.height || Number(img.getAttribute('height')) || 0;
+      if (w && h && w < 48 && h < 48) return null;
+    }
+    return best;
+  }
+
   function chooseFull(img) {
     const width = Number(img.getAttribute('width') || 0);
     const height = Number(img.getAttribute('height') || 0);
@@ -275,18 +396,22 @@
     }
     const src = pictureUrl(img);
     const found = ruleFor(src);
-    if (!found) return null;
-    const swapped = applySwaps(found.url.href, found.rule);
-    if (swapped) return directFull(swapped) || swapped;
-    const grown = directFull(found.url.href);
-    if (grown) return grown;
-    const link = typeof img.closest === 'function' ? img.closest('a') : null;
-    if (link && found.rule.useLink !== false) {
-      const fromLink = directFull(link.href);
-      if (fromLink) return fromLink;
-      if (isDirectImage(link.href) && link.href !== found.url.href) return link.href;
+    if (found) {
+      const swapped = applySwaps(found.url.href, found.rule);
+      if (swapped) return directFull(swapped) || swapped;
+      const grown = directFull(found.url.href);
+      if (grown) return grown;
+      const link = typeof img.closest === 'function' ? img.closest('a') : null;
+      if (link && found.rule.useLink !== false) {
+        const fromLink = directFull(link.href);
+        if (fromLink) return fromLink;
+        if (isDirectImage(link.href) && link.href !== found.url.href) return link.href;
+      }
+      if (!found.rule.grow && !pageSaved()) return found.url.href;
     }
-    return found.url.href;
+    const shop = shopFull(img);
+    if (shop) return shop;
+    return null;
   }
 
   let popupHost = null;
@@ -487,11 +612,18 @@
 
     view.addEventListener('load', place);
     let triedFallback = false;
+    let triedAmazon = false;
     view.addEventListener('error', () => {
       try {
         const current = new URL(view.src);
         if (current.searchParams.get('name') === 'orig') {
           current.searchParams.set('name', 'large');
+          view.src = current.href;
+          return;
+        }
+        if (!triedAmazon && /\/images\/I\//i.test(current.pathname) && !/\._/.test(current.pathname)) {
+          triedAmazon = true;
+          current.pathname = current.pathname.replace(/(\.[a-z0-9]+)$/i, '._AC_SL1500_$1');
           view.src = current.href;
           return;
         }
@@ -682,10 +814,40 @@
     return { from: from, to: to };
   }
 
+  const AMAZON_DOMAINS = 'amazon.com, amazon.co.uk, amazon.sa, amazon.ae, amazon.eg, amazon.de, amazon.fr, amazon.it, amazon.es, amazon.nl, amazon.se, amazon.pl, amazon.com.be, amazon.com.tr, amazon.ca, amazon.com.mx, amazon.com.br, amazon.com.au, amazon.co.jp, amazon.in, amazon.sg, amazon.cn, media-amazon.com, ssl-images-amazon.com, images-amazon.com';
+  const ALI_DOMAINS = 'aliexpress.com, aliexpress.ru, aliexpress.us, alicdn.com, aliexpress-media.com';
+
+  function isAmazonDomain(domain) {
+    const host = String(domain || '').toLowerCase();
+    return host === 'amazon.com' || host.startsWith('amazon.') || host === 'media-amazon.com' || host.endsWith('.media-amazon.com') || host === 'ssl-images-amazon.com' || host.endsWith('.ssl-images-amazon.com') || host === 'images-amazon.com' || host.endsWith('.images-amazon.com');
+  }
+
+  function isAliDomain(domain) {
+    const host = String(domain || '').toLowerCase();
+    return host === 'aliexpress.com' || host.startsWith('aliexpress.') || host === 'alicdn.com' || host.endsWith('.alicdn.com') || host === 'aliexpress-media.com' || host.endsWith('.aliexpress-media.com');
+  }
+
+  function collapseFamilies(found) {
+    let amazon = false;
+    let ali = false;
+    const rest = [];
+    found.forEach((draft) => {
+      const parts = domainsOf(draft);
+      if (parts.some(isAmazonDomain)) amazon = true;
+      else if (parts.some(isAliDomain)) ali = true;
+      else rest.push(draft);
+    });
+    if (amazon) rest.unshift({ name: 'Amazon', domain: AMAZON_DOMAINS, useLink: true, swaps: [], grow: true });
+    if (ali) rest.unshift({ name: 'AliExpress', domain: ALI_DOMAINS, useLink: true, swaps: [], grow: true });
+    return rest;
+  }
+
   function discoverFromDocument(doc, base) {
     const buckets = new Map();
     let pageHost = '';
     try { pageHost = baseDomain(new URL(base).hostname); } catch (e) {}
+    const found = [];
+    if (pageHost) found.push({ name: pageHost.split('.')[0], domain: pageHost, useLink: true, swaps: [], grow: true });
     doc.querySelectorAll('img').forEach((img) => {
       const width = Number(img.getAttribute('width') || 0);
       const height = Number(img.getAttribute('height') || 0);
@@ -705,17 +867,18 @@
         bucket.plain += 1;
       }
     });
-    const found = [];
     buckets.forEach((bucket, domain) => {
+      if (!bucket.swap && domain !== pageHost) return;
       if (bucket.page && bucket.linked === 0 && bucket.plain < 3) return;
       found.push({
         name: domain.split('.')[0],
         domain: domain,
         useLink: true,
+        grow: false,
         swaps: bucket.swap ? [bucket.swap] : [],
       });
     });
-    return found;
+    return collapseFamilies(found);
   }
 
   function covered(domain) {
@@ -725,15 +888,33 @@
   function mergeDiscovered(found) {
     const added = [];
     found.forEach((draft) => {
-      if (covered(draft.domain)) return;
-      let name = draft.name;
-      let n = 2;
-      while (rules.some((rule) => String(rule.name).toLowerCase() === name.toLowerCase())) {
-        name = draft.name + String(n);
-        n += 1;
+      const parts = domainsOf(draft);
+      if (!parts.length) return;
+      const existing = rules.find((rule) => domainsOf(rule).some((item) => parts.some((part) => item === part)));
+      if (!existing) {
+        let name = draft.name;
+        let n = 2;
+        while (rules.some((rule) => String(rule.name).toLowerCase() === name.toLowerCase())) {
+          name = draft.name + String(n);
+          n += 1;
+        }
+        rules.push({ name: name, domain: parts.join(', '), useLink: draft.useLink !== false, grow: draft.grow === true, swaps: draft.swaps || [] });
+        added.push(name);
+        return;
       }
-      rules.push({ name: name, domain: draft.domain, useLink: true, swaps: draft.swaps || [] });
-      added.push(draft.domain);
+      const classic = existing.swaps && existing.swaps[0] && existing.swaps[0].from;
+      const have = domainsOf(existing);
+      const missing = parts.filter((part) => !have.some((item) => item === part));
+      let changed = false;
+      if (missing.length && !classic) {
+        existing.domain = have.concat(missing).join(', ');
+        changed = true;
+      }
+      if (draft.grow && existing.grow !== true && !classic) {
+        existing.grow = true;
+        changed = true;
+      }
+      if (changed) added.push(existing.name);
     });
     if (added.length) gmSet('hosts', rules);
     return added;
@@ -914,7 +1095,7 @@
 
     const findBox = el('div', 'box');
     findBox.appendChild(el('h2', null, 'Add sites from a link'));
-    findBox.appendChild(el('p', null, 'Paste a page link. Picture sites are added for you.'));
+    findBox.appendChild(el('p', null, 'Paste a shop or picture page. Thumbnails on that site open at full size.'));
     const pageInput = document.createElement('input');
     pageInput.placeholder = 'https://example.com/page';
     findBox.appendChild(pageInput);
@@ -928,9 +1109,14 @@
     findBox.appendChild(findMessage);
     root.appendChild(findBox);
 
-    function showFound(added) {
+    function showFound(added, pageHost) {
       if (document.getElementById('kaser-full-image-saved')) drawSavedWindow();
       if (!added.length) {
+        if (pageHost && covered(pageHost)) {
+          findMessage.className = 'ok';
+          findMessage.textContent = 'This site is already saved. Hover a picture.';
+          return;
+        }
         findMessage.className = 'bad';
         findMessage.textContent = 'No new picture sites found.';
         return;
@@ -945,7 +1131,7 @@
         findMessage.textContent = 'Open the picture page first, then use This page.';
         return;
       }
-      showFound(mergeDiscovered(discoverFromDocument(document, location.href)));
+      showFound(mergeDiscovered(discoverFromDocument(document, location.href)), baseDomain(location.hostname));
     });
 
     findButton.addEventListener('click', () => {
@@ -964,7 +1150,7 @@
       findMessage.className = '';
       findMessage.textContent = 'Looking...';
       const here = pageUrl.split('#')[0] === location.href.split('#')[0];
-      const finish = (doc) => showFound(mergeDiscovered(discoverFromDocument(doc, pageUrl)));
+      const finish = (doc) => showFound(mergeDiscovered(discoverFromDocument(doc, pageUrl)), baseDomain(new URL(pageUrl).hostname));
       if (here && !isSettingsPage()) {
         finish(document);
         return;
