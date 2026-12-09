@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Full image instead of thumbnail
 // @namespace    kaser.full-image-hosts
-// @version      2.9.0
-// @description  Hover a saved-site thumbnail to enlarge the picture. On IMDb, hover any poster or photo. Click the enlarged picture to close it.
+// @version      2.10.0
+// @description  Hover a saved-site thumbnail to enlarge the picture. On IMDb, X, and Twitter, hover any picture. Click the enlarged picture to close it.
 // @updateURL    https://raw.githubusercontent.com/kaser4/full-image-hosts/main/full-image-hosts.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaser4/full-image-hosts/main/full-image-hosts.user.js
 // @match        *://*/*
@@ -221,9 +221,45 @@
     if (!amazon || !/\/images\/[MI]\//i.test(url.pathname)) return null;
     if (/nopicture|no-poster|placeholder|sprite|favicon|logo|icon|pixel|blank|spinner/i.test(url.pathname)) return null;
     let path = url.pathname;
-    if (/@?\._V1/i.test(path)) path = path.replace(/(@?\._V1).*?(\.[a-z0-9]+)$/i, '$1_.jpg');
+    if (/@\._/i.test(path)) path = path.replace(/@\._.*?(\.[a-z0-9]+)$/i, '@._V1_.jpg');
+    else if (/\._V1/i.test(path)) path = path.replace(/\._V1.*?(\.[a-z0-9]+)$/i, '._V1_.jpg');
+    else if (/\._(?:SX|SY|UX|UY|CR|QL|AC|SR|FM|ML)/i.test(path)) path = path.replace(/\._[^/]*?(\.[a-z0-9]+)$/i, '._V1_.jpg');
     url.pathname = path;
     url.search = '';
+    url.hash = '';
+    return url.href;
+  }
+
+  function onX() {
+    const host = location.hostname.toLowerCase();
+    return host === 'x.com' || host.endsWith('.x.com') || host === 'twitter.com' || host.endsWith('.twitter.com');
+  }
+
+  function xFull(raw) {
+    if (!onX() || !raw || String(raw).indexOf('data:') === 0) return null;
+    let url;
+    try { url = new URL(raw, location.href); } catch (e) { return null; }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    const host = url.hostname.toLowerCase();
+    if (host !== 'pbs.twimg.com') return null;
+    if (/\.svg($|\?)/i.test(url.pathname) || /emoji|twemoji|hashflag/i.test(url.pathname)) return null;
+    if (/\/profile_images\//i.test(url.pathname)) {
+      url.pathname = url.pathname.replace(/_(?:normal|bigger|mini|200x200|400x400)(\.[a-z0-9]+)$/i, '_400x400$1');
+      url.search = '';
+      url.hash = '';
+      return url.href;
+    }
+    if (/\/profile_banners\//i.test(url.pathname)) {
+      url.pathname = url.pathname.replace(/\/\d+x\d+$/i, '/1500x500');
+      url.search = '';
+      url.hash = '';
+      return url.href;
+    }
+    url.pathname = url.pathname.replace(/:(?:small|medium|large|thumb|orig|\d+x\d+)$/i, '');
+    const format = (url.searchParams.get('format') || '').toLowerCase();
+    const ext = (url.pathname.match(/\.([a-z0-9]+)$/i) || [])[1];
+    const kept = format === 'png' || format === 'gif' || ext === 'png' || ext === 'gif' ? (format || ext) : 'jpg';
+    url.search = '?format=' + kept + '&name=orig';
     url.hash = '';
     return url.href;
   }
@@ -234,6 +270,8 @@
     if (!(width && height && width < 48 && height < 48)) {
       const imdb = imdbFull(pictureUrl(img)) || imdbFull(img.currentSrc);
       if (imdb) return imdb;
+      const x = xFull(pictureUrl(img)) || xFull(img.currentSrc);
+      if (x) return x;
     }
     const src = pictureUrl(img);
     const found = ruleFor(src);
@@ -295,11 +333,28 @@
     return String((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
   }
 
-  function pictureControl(node) {
+  function ownUi(node) {
+    return !!(node && node.closest && (node.closest('#kaser-full-popup') || node.closest('#kaser-full-image-host') || node.closest('#kaser-full-image-saved')));
+  }
+
+  function pictureUnderPointer(event) {
+    if (!event || typeof document.elementsFromPoint !== 'function') return null;
+    const stack = document.elementsFromPoint(event.clientX, event.clientY);
+    for (let i = 0; i < stack.length; i += 1) {
+      const item = stack[i];
+      if (!item || item.tagName !== 'IMG' || ownUi(item)) continue;
+      if (chooseFull(item)) return item;
+    }
+    return null;
+  }
+
+  function pictureControl(node, event) {
     if (!node || !node.closest) return null;
-    if (node.closest('#kaser-full-popup') || node.closest('#kaser-full-image-host') || node.closest('#kaser-full-image-saved')) return null;
+    if (ownUi(node)) return null;
     const img = node.closest('img');
     if (img && chooseFull(img)) return img;
+    const under = pictureUnderPointer(event);
+    if (under) return under;
     return node.closest('a, button, [data-src], [data-url], [data-image], [data-full], [data-href], [onclick]');
   }
 
@@ -380,7 +435,7 @@
     return Promise.resolve(null);
   }
 
-  function showPopup(url, pointer) {
+  function showPopup(url, pointer, fallback) {
     if (!url) return;
     const host = document.createElement('div');
     host.id = 'kaser-full-popup';
@@ -431,7 +486,23 @@
     }
 
     view.addEventListener('load', place);
-    view.addEventListener('error', () => closePopup());
+    let triedFallback = false;
+    view.addEventListener('error', () => {
+      try {
+        const current = new URL(view.src);
+        if (current.searchParams.get('name') === 'orig') {
+          current.searchParams.set('name', 'large');
+          view.src = current.href;
+          return;
+        }
+      } catch (e) {}
+      if (!triedFallback && fallback && view.src !== fallback) {
+        triedFallback = true;
+        view.src = fallback;
+        return;
+      }
+      closePopup();
+    });
     popupMove = (event) => {
       pointerX = event.clientX;
       pointerY = event.clientY;
@@ -461,7 +532,7 @@
     if (!full) return;
     closePopup();
     popupHost = img;
-    showPopup(full, pointer);
+    showPopup(full, pointer, pictureUrl(img) || img.currentSrc);
   }
 
   function watch() {
@@ -497,7 +568,7 @@
 
     document.addEventListener('mouseover', (event) => {
       if (document.getElementById('kaser-full-popup')) return;
-      const el = pictureControl(event.target);
+      const el = pictureControl(event.target, event);
       if (!interesting(el)) return;
       if (el.classList) el.classList.add('kaser-zoom');
       if (el === hoverKey) return;
@@ -511,7 +582,8 @@
           if (document.getElementById('kaser-full-popup')) return;
           closePopup();
           popupHost = el;
-          showPopup(url, pointer);
+          const fallback = el.tagName === 'IMG' ? (pictureUrl(el) || el.currentSrc) : '';
+          showPopup(url, pointer, fallback);
         });
       }, hoverDelay());
     }, true);
@@ -520,6 +592,10 @@
       if (document.getElementById('kaser-full-popup')) return;
       if (!hoverKey) return;
       if (event.relatedTarget && hoverKey.contains && hoverKey.contains(event.relatedTarget)) return;
+      if (hoverKey.tagName === 'IMG') {
+        const box = hoverKey.getBoundingClientRect();
+        if (event.clientX >= box.left && event.clientX <= box.right && event.clientY >= box.top && event.clientY <= box.bottom) return;
+      }
       cancelHover();
       hoverKey = null;
     }, true);
