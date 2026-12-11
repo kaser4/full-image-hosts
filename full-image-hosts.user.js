@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Full image instead of thumbnail
 // @namespace    kaser.full-image-hosts
-// @version      2.11.0
-// @description  Hover a saved shop or picture site to enlarge the picture. Amazon and AliExpress thumbnails open at full size. Click the enlarged picture to close it.
+// @version      2.12.0
+// @description  Hover a saved shop or picture site to enlarge the picture. Amazon, AliExpress, and Fastpic thumbnails open at full size. Click the enlarged picture to close it.
 // @updateURL    https://raw.githubusercontent.com/kaser4/full-image-hosts/main/full-image-hosts.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaser4/full-image-hosts/main/full-image-hosts.user.js
 // @match        *://*/*
@@ -36,7 +36,7 @@
     },
     {
       name: 'fastpic',
-      domain: 'fastpic.org',
+      domain: 'fastpic.org, fastpic.ru',
       useLink: true,
       swaps: [
         { from: '/thumb/', to: '/big/' },
@@ -286,6 +286,58 @@
     return url.href;
   }
 
+  function fastpicHost(hostname) {
+    const host = String(hostname || '').toLowerCase();
+    return host === 'fastpic.org' || host.endsWith('.fastpic.org') || host === 'fastpic.ru' || host.endsWith('.fastpic.ru');
+  }
+
+  function fastpicFileId(raw) {
+    const match = String(raw || '').match(/\/([a-f0-9]{16,})\.(?:jpe?g|png|gif|webp)/i);
+    return match ? match[1].toLowerCase() : '';
+  }
+
+  function fastpicBig(raw) {
+    let url;
+    try { url = new URL(raw, location.href); } catch (e) { return null; }
+    if (!fastpicHost(url.hostname) || !/\/(?:thumb|preview)\//i.test(url.pathname)) return null;
+    url.pathname = url.pathname.replace(/\/thumb\//i, '/big/').replace(/\/preview\//i, '/big/').replace(/\.jpeg$/i, '.jpg');
+    url.search = '';
+    url.hash = '';
+    return url.href;
+  }
+
+  function fastpicSigned(img, raw) {
+    const id = fastpicFileId(raw);
+    if (!id || !img || typeof img.closest !== 'function') return null;
+    const root = img.closest('.image-wrapper') || img.closest('main') || document;
+    if (!root.querySelectorAll) return null;
+    const templates = root.querySelectorAll('template');
+    for (let i = 0; i < templates.length; i += 1) {
+      const inner = templates[i].content && templates[i].content.querySelector('img');
+      const abs = inner && absoluteUrl(inner.getAttribute('src'), location.href);
+      if (abs && abs.toLowerCase().indexOf('/' + id + '.') !== -1 && /\/big\//i.test(abs)) return abs;
+    }
+    return null;
+  }
+
+  function fastpicGate(doc, base) {
+    const links = doc.querySelectorAll('a[href]');
+    for (let i = 0; i < links.length; i += 1) {
+      const abs = absoluteUrl(links[i].getAttribute('href'), base);
+      if (/https?:\/\/(?:www\.)?fastpic\.(?:org|ru)\/view\//i.test(abs) && /[?&]p\d+=/i.test(abs)) return abs;
+    }
+    return '';
+  }
+
+  function discoverReady(doc, base) {
+    const next = fastpicGate(doc, base);
+    if (!next || next.split('#')[0] === String(base).split('#')[0]) return Promise.resolve({ doc: doc, base: base });
+    return fetchPage(next).then((html) => ({
+      doc: new DOMParser().parseFromString(html, 'text/html'),
+      base: next,
+    })).catch(() => ({ doc: doc, base: base }));
+  }
+
   function pageSaved() {
     return rules.some((rule) => rule.grow && hostMatches(location.hostname, rule));
   }
@@ -395,6 +447,8 @@
       if (x) return x;
     }
     const src = pictureUrl(img);
+    const fastpic = fastpicSigned(img, src) || fastpicBig(src) || fastpicBig(img.currentSrc);
+    if (fastpic) return fastpic;
     const found = ruleFor(src);
     if (found) {
       const swapped = applySwaps(found.url.href, found.rule);
@@ -1131,7 +1185,11 @@
         findMessage.textContent = 'Open the picture page first, then use This page.';
         return;
       }
-      showFound(mergeDiscovered(discoverFromDocument(document, location.href)), baseDomain(location.hostname));
+      findMessage.className = '';
+      findMessage.textContent = 'Looking...';
+      discoverReady(document, location.href).then((opened) => {
+        showFound(mergeDiscovered(discoverFromDocument(opened.doc, opened.base)), baseDomain(new URL(opened.base).hostname));
+      });
     });
 
     findButton.addEventListener('click', () => {
@@ -1150,17 +1208,18 @@
       findMessage.className = '';
       findMessage.textContent = 'Looking...';
       const here = pageUrl.split('#')[0] === location.href.split('#')[0];
-      const finish = (doc) => showFound(mergeDiscovered(discoverFromDocument(doc, pageUrl)), baseDomain(new URL(pageUrl).hostname));
+      const finish = (opened) => showFound(mergeDiscovered(discoverFromDocument(opened.doc, opened.base)), baseDomain(new URL(opened.base).hostname));
+      const fail = () => {
+        findMessage.className = 'bad';
+        findMessage.textContent = 'Could not open that page.';
+      };
       if (here && !isSettingsPage()) {
-        finish(document);
+        discoverReady(document, location.href).then(finish);
         return;
       }
       fetchPage(pageUrl).then((html) => {
-        finish(new DOMParser().parseFromString(html, 'text/html'));
-      }).catch(() => {
-        findMessage.className = 'bad';
-        findMessage.textContent = 'Could not open that page.';
-      });
+        discoverReady(new DOMParser().parseFromString(html, 'text/html'), pageUrl).then(finish);
+      }).catch(fail);
     });
 
     document.documentElement.appendChild(host);
