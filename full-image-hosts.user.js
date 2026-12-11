@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Full image instead of thumbnail
 // @namespace    kaser.full-image-hosts
-// @version      2.15.0
+// @version      2.16.0
 // @description  Hover a saved shop or picture site to enlarge the picture. Amazon, AliExpress, and Fastpic thumbnails open at full size. Click the enlarged picture to close it.
 // @updateURL    https://raw.githubusercontent.com/kaser4/full-image-hosts/main/full-image-hosts.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaser4/full-image-hosts/main/full-image-hosts.user.js
@@ -543,12 +543,17 @@
   let popupHost = null;
   let popupMove = null;
   let popupWheel = null;
+  let popupBlob = null;
 
   function closePopup() {
     if (popupMove) document.removeEventListener('mousemove', popupMove, true);
     if (popupWheel) document.removeEventListener('wheel', popupWheel, true);
     popupMove = null;
     popupWheel = null;
+    if (popupBlob) {
+      try { URL.revokeObjectURL(popupBlob); } catch (e) {}
+      popupBlob = null;
+    }
     const popup = document.getElementById('kaser-full-popup');
     if (popup) popup.remove();
     popupHost = null;
@@ -669,7 +674,7 @@
     const id = fastpicFileId(raw);
     const pages = fastpicViewPages(raw);
     if (!pages.length) return Promise.resolve(null);
-    const key = 'fastpic:' + (id || pages[0]);
+    const key = 'fastpic-sign:' + (id || pages[0]);
     if (pagePictureCache.has(key)) return pagePictureCache.get(key);
     const job = pages.reduce((chain, page) => chain.then((found) => {
       if (found) return found;
@@ -686,6 +691,55 @@
     return job;
   }
 
+  function fetchFastpicBlob(url) {
+    return new Promise((resolve) => {
+      if (!url || typeof GM_xmlhttpRequest !== 'function') {
+        resolve(null);
+        return;
+      }
+      GM_xmlhttpRequest({
+        method: 'GET',
+        url: url,
+        headers: { Referer: 'https://fastpic.org/', Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8' },
+        responseType: 'blob',
+        anonymous: false,
+        timeout: 30000,
+        onload: (res) => {
+          try {
+            const blob = res.response;
+            const type = blob && blob.type ? String(blob.type) : '';
+            if (!(res.status >= 200 && res.status < 400) || !blob || blob.size < 1000) {
+              resolve(null);
+              return;
+            }
+            if (type && type.indexOf('image/') !== 0 && type.indexOf('octet-stream') === -1) {
+              resolve(null);
+              return;
+            }
+            resolve(URL.createObjectURL(blob));
+          } catch (e) {
+            resolve(null);
+          }
+        },
+        onerror: () => resolve(null),
+        ontimeout: () => resolve(null),
+      });
+    });
+  }
+
+  function openFastpic(raw) {
+    const openable = fastpicOpenable(raw);
+    return loadFastpicSigned(raw).then((signed) => {
+      const target = signed || openable;
+      if (!target) return null;
+      return fetchFastpicBlob(target).then((blobUrl) => {
+        if (blobUrl) return { url: blobUrl, blob: blobUrl, fallback: openable || '' };
+        if (signed) return { url: signed, blob: null, fallback: openable || '' };
+        return openable ? { url: openable, blob: null, fallback: '' } : null;
+      });
+    });
+  }
+
   function loadPicturePage(url) {
     if (pagePictureCache.has(url)) return pagePictureCache.get(url);
     const headers = /turboimagehost\.com/i.test(url) ? { Referer: 'https://www.turboimagehost.com/', Accept: 'text/html' } : null;
@@ -697,27 +751,38 @@
   function resolveControl(el) {
     if (!el) return Promise.resolve(null);
     const fastpicRaw = fastpicSource(el);
-    if (fastpicRaw && fastpicUnsigned(fastpicRaw)) {
+    if (fastpicRaw && (fastpicUnsigned(fastpicRaw) || (el.tagName === 'IMG' && fastpicSigned(el, fastpicRaw)))) {
       const local = el.tagName === 'IMG' ? fastpicSigned(el, fastpicRaw) : null;
-      if (local) return Promise.resolve(local);
-      const fallback = fastpicOpenable(fastpicRaw) || (el.tagName === 'IMG' ? chooseFull(el) : null);
-      return loadFastpicSigned(fastpicRaw).then((full) => full || fallback);
+      if (local) {
+        return fetchFastpicBlob(local).then((blobUrl) => ({
+          url: blobUrl || local,
+          blob: blobUrl,
+          fallback: fastpicOpenable(fastpicRaw) || '',
+        }));
+      }
+      return openFastpic(fastpicRaw);
     }
     const page = pageFor(el);
     if (page) {
-      return loadPicturePage(page).then((full) => full || (el.tagName === 'IMG' ? chooseFull(el) : null));
+      return loadPicturePage(page).then((full) => {
+        const next = full || (el.tagName === 'IMG' ? chooseFull(el) : null);
+        return next ? { url: next, blob: null, fallback: el.tagName === 'IMG' ? (pictureUrl(el) || el.currentSrc || '') : '' } : null;
+      });
     }
-    if (el.tagName === 'IMG') return Promise.resolve(chooseFull(el));
+    if (el.tagName === 'IMG') {
+      const full = chooseFull(el);
+      return Promise.resolve(full ? { url: full, blob: null, fallback: pictureUrl(el) || el.currentSrc || '' } : null);
+    }
     const raw = controlAddress(el);
     if (!raw) return Promise.resolve(null);
     const known = knownPicture(raw);
-    if (known && isDirectImage(known)) return Promise.resolve(known);
-    if (isDirectImage(raw) && /^pics?\s*\d+$/i.test(buttonText(el))) return Promise.resolve(raw);
+    if (known && isDirectImage(known)) return Promise.resolve({ url: known, blob: null, fallback: '' });
+    if (isDirectImage(raw) && /^pics?\s*\d+$/i.test(buttonText(el))) return Promise.resolve({ url: raw, blob: null, fallback: '' });
     const hostKnown = rules.some((rule) => {
       try { return hostMatches(new URL(raw).hostname, rule); } catch (e) { return false; }
     });
     if ((hostKnown && looksLikePicturePage(raw)) || /^pics?\s*\d+$/i.test(buttonText(el))) {
-      return loadPicturePage(raw);
+      return loadPicturePage(raw).then((full) => (full ? { url: full, blob: null, fallback: '' } : null));
     }
     return Promise.resolve(null);
   }
@@ -747,7 +812,8 @@
     style.textContent = 'img{position:fixed;margin:0;padding:0;border:0;background:transparent;box-shadow:none;max-width:none;max-height:none;pointer-events:auto;cursor:zoom-out;}';
     const view = document.createElement('img');
     view.alt = '';
-    view.referrerPolicy = 'no-referrer';
+    const fastpicImage = /fastpic\.(?:org|ru)\/(?:thumb|preview|big)\//i.test(String(url)) || String(url).indexOf('blob:') === 0;
+    view.referrerPolicy = fastpicImage ? 'origin' : 'no-referrer';
     let scale = 1;
     let pointerX = pointer ? pointer.x : window.innerWidth / 2;
     let pointerY = pointer ? pointer.y : window.innerHeight / 2;
@@ -822,11 +888,13 @@
   }
 
   function openPopup(img, pointer) {
-    const full = chooseFull(img);
-    if (!full) return;
-    closePopup();
-    popupHost = img;
-    showPopup(full, pointer, pictureUrl(img) || img.currentSrc);
+    resolveControl(img).then((result) => {
+      if (!result || !result.url) return;
+      closePopup();
+      popupHost = img;
+      if (result.blob) popupBlob = result.blob;
+      showPopup(result.url, pointer, result.fallback || '');
+    });
   }
 
   function watch() {
@@ -872,13 +940,17 @@
       hoverKey = el;
       const pointer = { x: event.clientX, y: event.clientY };
       hoverTimer = setTimeout(() => {
-        resolveControl(el).then((url) => {
-          if (token !== hoverToken || !url) return;
-          if (document.getElementById('kaser-full-popup')) return;
+        resolveControl(el).then((result) => {
+          if (token !== hoverToken || !result || !result.url || document.getElementById('kaser-full-popup')) {
+            if (result && result.blob) {
+              try { URL.revokeObjectURL(result.blob); } catch (e) {}
+            }
+            return;
+          }
           closePopup();
           popupHost = el;
-          const fallback = el.tagName === 'IMG' ? (pictureUrl(el) || el.currentSrc) : '';
-          showPopup(url, pointer, fallback);
+          if (result.blob) popupBlob = result.blob;
+          showPopup(result.url, pointer, result.fallback || '');
         });
       }, hoverDelay());
     }, true);
