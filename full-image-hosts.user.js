@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Full image instead of thumbnail
 // @namespace    kaser.full-image-hosts
-// @version      2.14.0
+// @version      2.15.0
 // @description  Hover a saved shop or picture site to enlarge the picture. Amazon, AliExpress, and Fastpic thumbnails open at full size. Click the enlarged picture to close it.
 // @updateURL    https://raw.githubusercontent.com/kaser4/full-image-hosts/main/full-image-hosts.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaser4/full-image-hosts/main/full-image-hosts.user.js
@@ -318,10 +318,21 @@
   function fastpicViewPages(raw) {
     const primary = fastpicView(raw);
     if (!primary) return [];
-    const pages = [primary];
-    if (/\.jpg\.html$/i.test(primary)) pages.push(primary.replace(/\.jpg\.html$/i, '.png.html'));
-    else if (/\.png\.html$/i.test(primary)) pages.push(primary.replace(/\.png\.html$/i, '.jpg.html'));
-    return pages;
+    if (/\.jpg\.html$/i.test(primary)) return [primary.replace(/\.jpg\.html$/i, '.png.html'), primary];
+    if (/\.png\.html$/i.test(primary)) return [primary, primary.replace(/\.png\.html$/i, '.jpg.html')];
+    return [primary];
+  }
+
+  function fastpicOpenable(raw) {
+    let url;
+    try { url = new URL(raw, location.href); } catch (e) { return null; }
+    if (!fastpicHost(url.hostname)) return null;
+    if (url.searchParams.get('md5') && /\/big\//i.test(url.pathname)) return url.href;
+    if (!/\/(?:thumb|preview|big)\//i.test(url.pathname)) return null;
+    url.pathname = url.pathname.replace(/\/thumb\//i, '/big/').replace(/\/preview\//i, '/big/');
+    url.search = '';
+    url.hash = '';
+    return url.href;
   }
 
   function signedFastpic(html, wantId) {
@@ -507,10 +518,11 @@
     const linkHref = typeof img.closest === 'function' && img.closest('a') ? absoluteUrl(img.closest('a').getAttribute('href'), location.href) : '';
     const fastpic = fastpicSigned(img, src) || fastpicSigned(img, linkHref);
     if (fastpic) return fastpic;
-    if (fastpicUnsigned(src) || fastpicUnsigned(linkHref)) return null;
+    const fastpicFile = fastpicOpenable(linkHref) || fastpicOpenable(src) || fastpicOpenable(img.currentSrc);
+    if (fastpicFile) return fastpicFile;
     const found = ruleFor(src);
     if (found) {
-      if (fastpicHost(found.url.hostname)) return null;
+      if (fastpicHost(found.url.hostname)) return fastpicOpenable(found.url.href);
       const swapped = applySwaps(found.url.href, found.rule);
       if (swapped) return directFull(swapped) || swapped;
       const grown = directFull(found.url.href);
@@ -688,7 +700,8 @@
     if (fastpicRaw && fastpicUnsigned(fastpicRaw)) {
       const local = el.tagName === 'IMG' ? fastpicSigned(el, fastpicRaw) : null;
       if (local) return Promise.resolve(local);
-      return loadFastpicSigned(fastpicRaw).then((full) => full || (el.tagName === 'IMG' ? chooseFull(el) : null));
+      const fallback = fastpicOpenable(fastpicRaw) || (el.tagName === 'IMG' ? chooseFull(el) : null);
+      return loadFastpicSigned(fastpicRaw).then((full) => full || fallback);
     }
     const page = pageFor(el);
     if (page) {
