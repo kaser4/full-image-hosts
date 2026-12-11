@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Full image instead of thumbnail
 // @namespace    kaser.full-image-hosts
-// @version      2.13.0
+// @version      2.14.0
 // @description  Hover a saved shop or picture site to enlarge the picture. Amazon, AliExpress, and Fastpic thumbnails open at full size. Click the enlarged picture to close it.
 // @updateURL    https://raw.githubusercontent.com/kaser4/full-image-hosts/main/full-image-hosts.user.js
 // @downloadURL  https://raw.githubusercontent.com/kaser4/full-image-hosts/main/full-image-hosts.user.js
@@ -296,14 +296,11 @@
     return match ? match[1].toLowerCase() : '';
   }
 
-  function fastpicBig(raw) {
+  function fastpicUnsigned(raw) {
     let url;
-    try { url = new URL(raw, location.href); } catch (e) { return null; }
-    if (!fastpicHost(url.hostname) || !/\/(?:thumb|preview)\//i.test(url.pathname)) return null;
-    url.pathname = url.pathname.replace(/\/thumb\//i, '/big/').replace(/\/preview\//i, '/big/').replace(/\.jpeg$/i, '.jpg');
-    url.search = '';
-    url.hash = '';
-    return url.href;
+    try { url = new URL(raw, location.href); } catch (e) { return false; }
+    if (!fastpicHost(url.hostname) || url.searchParams.get('md5')) return false;
+    return /\/(?:thumb|preview|big)\//i.test(url.pathname);
   }
 
   function fastpicView(raw) {
@@ -318,33 +315,66 @@
     return 'https://fastpic.org/fullview/' + server[1] + '/' + file[1] + '/' + file[2] + '/' + file[3] + '.' + ext + '.html';
   }
 
-  function signedFastpic(html) {
+  function fastpicViewPages(raw) {
+    const primary = fastpicView(raw);
+    if (!primary) return [];
+    const pages = [primary];
+    if (/\.jpg\.html$/i.test(primary)) pages.push(primary.replace(/\.jpg\.html$/i, '.png.html'));
+    else if (/\.png\.html$/i.test(primary)) pages.push(primary.replace(/\.png\.html$/i, '.jpg.html'));
+    return pages;
+  }
+
+  function signedFastpic(html, wantId) {
     const text = String(html || '').replace(/&amp;/g, '&');
     const re = /https?:\/\/i\d+\.fastpic\.(?:org|ru)\/big\/[^?\s"'<>]+\?[^"'<>\s]*md5=[A-Za-z0-9_-]+[^"'<>\s]*/gi;
     let match = re.exec(text);
+    let fallback = null;
     while (match) {
       try {
         const url = new URL(match[0]);
         url.searchParams.delete('dl');
-        if (url.searchParams.get('md5') && /\/big\//i.test(url.pathname)) return url.href;
+        if (!url.searchParams.get('md5') || !/\/big\//i.test(url.pathname)) {
+          match = re.exec(text);
+          continue;
+        }
+        if (wantId && url.pathname.toLowerCase().indexOf('/' + wantId + '.') === -1) {
+          match = re.exec(text);
+          continue;
+        }
+        if (!fallback) fallback = url.href;
+        if (!/&dl=1|\bdl=1\b/i.test(match[0])) return url.href;
       } catch (e) {}
       match = re.exec(text);
     }
-    return null;
+    return fallback;
   }
 
   function fastpicSigned(img, raw) {
     const id = fastpicFileId(raw);
     if (!id || !img || typeof img.closest !== 'function') return null;
-    const root = img.closest('.image-wrapper') || img.closest('main') || document;
-    if (!root.querySelectorAll) return null;
+    const root = img.closest('.image-wrapper') || img.parentElement;
+    if (!root || !root.querySelectorAll) return null;
     const templates = root.querySelectorAll('template');
     for (let i = 0; i < templates.length; i += 1) {
       const inner = templates[i].content && templates[i].content.querySelector('img');
       const abs = inner && absoluteUrl(inner.getAttribute('src'), location.href);
-      if (abs && abs.toLowerCase().indexOf('/' + id + '.') !== -1 && /\/big\//i.test(abs)) return abs;
+      if (!abs || abs.toLowerCase().indexOf('/' + id + '.') === -1 || !/\/big\//i.test(abs)) continue;
+      try {
+        if (new URL(abs).searchParams.get('md5')) return abs;
+      } catch (e) {}
     }
     return null;
+  }
+
+  function fastpicSource(el) {
+    if (!el) return '';
+    if (el.tagName === 'IMG') {
+      const link = typeof el.closest === 'function' ? el.closest('a') : null;
+      const href = link ? absoluteUrl(link.getAttribute('href'), location.href) : '';
+      if (href && fastpicUnsigned(href)) return href;
+      return pictureUrl(el) || el.currentSrc || '';
+    }
+    return controlAddress(el);
   }
 
   function fastpicGate(doc, base) {
@@ -474,10 +504,13 @@
       if (x) return x;
     }
     const src = pictureUrl(img);
-    const fastpic = fastpicSigned(img, src) || fastpicBig(src) || fastpicBig(img.currentSrc);
+    const linkHref = typeof img.closest === 'function' && img.closest('a') ? absoluteUrl(img.closest('a').getAttribute('href'), location.href) : '';
+    const fastpic = fastpicSigned(img, src) || fastpicSigned(img, linkHref);
     if (fastpic) return fastpic;
+    if (fastpicUnsigned(src) || fastpicUnsigned(linkHref)) return null;
     const found = ruleFor(src);
     if (found) {
+      if (fastpicHost(found.url.hostname)) return null;
       const swapped = applySwaps(found.url.href, found.rule);
       if (swapped) return directFull(swapped) || swapped;
       const grown = directFull(found.url.href);
@@ -589,17 +622,17 @@
 
   function pageFor(el) {
     if (!el) return null;
-    if (el.tagName === 'IMG') {
-      const raw = pictureUrl(el) || el.currentSrc || '';
-      if (!fastpicSigned(el, raw)) {
-        const view = fastpicView(raw);
-        if (view) return view;
-      }
-      const link = typeof el.closest === 'function' ? el.closest('a') : null;
-      return turboViewer(raw) || (link && turboViewer(link.getAttribute('href')));
+    const raw = fastpicSource(el);
+    if (raw && fastpicUnsigned(raw) && !(el.tagName === 'IMG' && fastpicSigned(el, raw))) {
+      const pages = fastpicViewPages(raw);
+      if (pages.length) return pages[0];
     }
-    const address = controlAddress(el);
-    return fastpicView(address) || turboViewer(address);
+    if (el.tagName === 'IMG') {
+      const src = pictureUrl(el) || el.currentSrc || '';
+      const link = typeof el.closest === 'function' ? el.closest('a') : null;
+      return turboViewer(src) || (link && turboViewer(link.getAttribute('href')));
+    }
+    return turboViewer(controlAddress(el));
   }
 
   function pictureFromHtml(html, base) {
@@ -620,26 +653,43 @@
     return knownPicture(src) || src;
   }
 
+  function loadFastpicSigned(raw) {
+    const id = fastpicFileId(raw);
+    const pages = fastpicViewPages(raw);
+    if (!pages.length) return Promise.resolve(null);
+    const key = 'fastpic:' + (id || pages[0]);
+    if (pagePictureCache.has(key)) return pagePictureCache.get(key);
+    const job = pages.reduce((chain, page) => chain.then((found) => {
+      if (found) return found;
+      return fetchPage(page, { Referer: 'https://fastpic.org/', Accept: 'text/html' }).then((html) => {
+        const signed = signedFastpic(html, id);
+        if (signed) return signed;
+        const doc = new DOMParser().parseFromString(html, 'text/html');
+        const gate = fastpicGate(doc, page);
+        if (!gate) return null;
+        return fetchPage(gate, { Referer: 'https://fastpic.org/', Accept: 'text/html' }).then((next) => signedFastpic(next, id));
+      }).catch(() => null);
+    }), Promise.resolve(null));
+    pagePictureCache.set(key, job);
+    return job;
+  }
+
   function loadPicturePage(url) {
     if (pagePictureCache.has(url)) return pagePictureCache.get(url);
     const headers = /turboimagehost\.com/i.test(url) ? { Referer: 'https://www.turboimagehost.com/', Accept: 'text/html' } : null;
-    const job = fetchPage(url, headers).then((html) => {
-      if (/fastpic\.(?:org|ru)/i.test(url)) {
-        const signed = signedFastpic(html);
-        if (signed) return signed;
-        const doc = new DOMParser().parseFromString(html, 'text/html');
-        const gate = fastpicGate(doc, url);
-        if (!gate) return null;
-        return fetchPage(gate).then((next) => signedFastpic(next));
-      }
-      return pictureFromHtml(html, url);
-    }).catch(() => null);
+    const job = fetchPage(url, headers).then((html) => pictureFromHtml(html, url)).catch(() => null);
     pagePictureCache.set(url, job);
     return job;
   }
 
   function resolveControl(el) {
     if (!el) return Promise.resolve(null);
+    const fastpicRaw = fastpicSource(el);
+    if (fastpicRaw && fastpicUnsigned(fastpicRaw)) {
+      const local = el.tagName === 'IMG' ? fastpicSigned(el, fastpicRaw) : null;
+      if (local) return Promise.resolve(local);
+      return loadFastpicSigned(fastpicRaw).then((full) => full || (el.tagName === 'IMG' ? chooseFull(el) : null));
+    }
     const page = pageFor(el);
     if (page) {
       return loadPicturePage(page).then((full) => full || (el.tagName === 'IMG' ? chooseFull(el) : null));
@@ -784,9 +834,10 @@
 
     function interesting(el) {
       if (!el) return false;
-      if (el.tagName === 'IMG') return !!(chooseFull(el) || pageFor(el));
+      if (el.tagName === 'IMG') return !!(chooseFull(el) || pageFor(el) || fastpicUnsigned(fastpicSource(el)));
       const raw = controlAddress(el);
       if (!raw) return false;
+      if (fastpicUnsigned(raw)) return true;
       if (knownPicture(raw)) return true;
       if (/^pics?\s*\d+$/i.test(buttonText(el))) return true;
       try {
